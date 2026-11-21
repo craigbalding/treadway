@@ -113,6 +113,22 @@ test('trusted startup redirect continues through external-identity controls in a
     assert.equal(result.status, 'verified', JSON.stringify(result));
     assert.deepEqual(synthetic.submitted, ['password', 'totp']);
     assert.equal(probes, 2); assert.deepEqual(synthetic.transportErrors, []);
+    // A second field can appear while a lazy provider resolves, without
+    // changing the document or classified stage. Refuse before entering it.
+    await fixture.session.navigate(IDP + '/login');
+    await fixture.session.eval('document.body.innerHTML=' + JSON.stringify(
+      '<h1>Enter password</h1><input name="password" type="password"><button type="submit" id="passwordPrimaryButton">Sign in</button>'));
+    const ambiguous = await new EntraLogin(fixture.session, {appOrigin: APP, idpOrigins: [IDP], evidenceRoot,
+      account: async () => ({username: 'member@example.invalid'}),
+      credentials: async () => {
+        await fixture.session.eval('document.querySelector("input").insertAdjacentHTML("afterend",\'<input name="decoy" type="password">\')');
+        return {username: 'member@example.invalid', password: 'synthetic-browser-password'};
+      },
+      verifyPrincipal: verifier, beforeSubmit: async () => true}).run();
+    assert.equal(ambiguous.status, 'credential_controls_ambiguous', JSON.stringify(ambiguous));
+    assert.equal(await fixture.session.eval('[...document.querySelectorAll("input")].every(x => x.value === "")'), true);
+    assert.equal(ambiguous.diagnostic.actions.at(-1).dispatch, 'refused');
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
     complete = true;
   });
 

@@ -279,7 +279,9 @@ class EntraLogin {
         const b=${JSON.stringify(b)},s=inspect();
         if(Date.now()>=b.deadline)return {error:'transition_deadline'};
         if(s.documentId!==b.documentId||s.origin!==b.origin||s.ready!=='complete'||classifyStage(s,b.config)!==b.stage)return {error:'screen_changed'};
-        ${kind === 'fill' ? `return (${fillSource})(${JSON.stringify({origin: b.origin, selector, value})});` : ''}
+        ${kind === 'fill' ? `const fields=[...document.querySelectorAll(${JSON.stringify(selector)})];
+          if(fields.length!==1||!fields[0].getClientRects().length||getComputedStyle(fields[0]).visibility==='hidden')return {error:'credential_controls_ambiguous'};
+          return (${fillSource})(${JSON.stringify({origin: b.origin, selector, value})});` : ''}
         ${kind === 'readSeed' ? `const account=s.body.match(/Account name:\\s*([^\\n\\r]+)/i);if(!account)return {error:'enrollment_account_unobserved'};if(account[1].trim().toLowerCase()!==b.username.toLowerCase())return {error:'enrollment_account_differs'};const m=s.body.match(/Secret key:\\s*([A-Z2-7 ]{16,128})/i);return {secret:m?m[1].replace(/\\s+/g,''):null};` : ''}
         ${['click', 'tile', 'text'].includes(kind) ? `let es=${kind === 'click' ? `Array.from(document.querySelectorAll(${JSON.stringify(selector)}))` : kind === 'tile' ? `Array.from(document.querySelectorAll('[data-test-id]')).filter(e=>e.getAttribute('data-test-id')===${JSON.stringify(value)})` : `Array.from(document.querySelectorAll('button,a,[role=button],input[type=submit]')).filter(e=>new RegExp(${JSON.stringify(value?.source)},${JSON.stringify(value?.flags)}).test((e.innerText||e.value||'').trim()))`};
           es=es.filter(e=>e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
