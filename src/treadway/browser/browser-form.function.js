@@ -18,14 +18,22 @@
     [...(e.labels || [])].map(l => clean(l.textContent)).join(' ') ||
     (e.isContentEditable ? clean(e.getAttribute('aria-placeholder') || e.getAttribute('data-placeholder')) : clean(e.textContent)) ||
     (['submit', 'button', 'reset'].includes(e.type) ? e.value : '') || e.title || '';
-  const signature = e => [e.tagName, e.id, e.getAttribute('name'), e.getAttribute('role'), e.type, label(e)];
+  // HTMLFormElement named controls can shadow .id/.type with DOM nodes.
+  // Reference metadata must contain attributes and primitive label text only.
+  const attribute = (e, name) => Element.prototype.getAttribute.call(e, name);
+  const tagName = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName').get;
+  const signature = e => [tagName.call(e), attribute(e,'id'), attribute(e,'name'),
+    attribute(e,'role'), attribute(e,'type'), clean(label(e))];
+  const sameSignature = (previous, current) => Array.isArray(previous) &&
+    previous.length === current.length && previous.every((value, index) =>
+      (typeof value === 'string' || value === null) && value === current[index]);
   let state = window[KEY];
   if (!state) state = window[KEY] = { documentId: randomId(), next: 0, nodes: new Map(), ids: new WeakMap(), events: [] };
   if (state.url !== location.href) { state.url=location.href; state.locationId=randomId(); }
   const publicURL = x => { try { const u=new URL(x,location.href); return u.origin+u.pathname; } catch { return null; } };
   const ref = e => {
     const previous=state.nodes.get(state.ids.get(e));
-    if (!previous || JSON.stringify(previous.signature)!==JSON.stringify(signature(e))) {
+    if (!previous || !sameSignature(previous.signature, signature(e))) {
       const id = `${state.documentId}:${++state.next}`;
       state.ids.set(e, id); state.nodes.set(id, { node: e, signature: signature(e) });
     }
@@ -33,7 +41,7 @@
   };
   const resolve = id => {
     const entry = state.nodes.get(id);
-    if (!entry || !entry.node.isConnected || JSON.stringify(entry.signature) !== JSON.stringify(signature(entry.node))) {
+    if (!entry || !entry.node.isConnected || !sameSignature(entry.signature, signature(entry.node))) {
       throw new Error('stale_or_unknown_reference: inspect again');
     }
     return entry.node;

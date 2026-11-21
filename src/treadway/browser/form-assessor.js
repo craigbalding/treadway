@@ -43,7 +43,11 @@ class FormAssessor {
     }, { timeoutMs });
     if (r.exceptionDetails || !r.result || !Object.hasOwn(r.result, 'value')) {
       const fixed=/^Error: ([a-z_]+)(?:: inspect again)?$/.exec((r.exceptionDetails?.exception?.description||'').split('\n')[0]);
-      throw new Error('form_runtime_failed: ' + (fixed?.[1] || r.exceptionDetails?.text || 'missing result'));
+      const error = new Error('form_runtime_failed: ' + (fixed?.[1] || r.exceptionDetails?.text || 'missing result'));
+      // Keep unexpected evaluation failures diagnosable for an explicit private
+      // capture without adding page text or values to the ordinary error string.
+      if (r.exceptionDetails) Object.defineProperty(error, 'exceptionDetails', { value: r.exceptionDetails });
+      throw error;
     }
     return r.result.value;
   }
