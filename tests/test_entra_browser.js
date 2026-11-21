@@ -9,7 +9,7 @@ const {widgetFixture, browserRoot} = require('./browser-fixture.js');
 const {EntraLogin, createPrincipalVerifier, totp} = require(path.join(browserRoot, 'entra.js'));
 
 const APP = 'https://workboard.example.invalid', IDP = 'https://idp.example.invalid';
-function loginPage(enrollment) {
+function loginPage(enrollment, externalIdentity = false) {
   const stages = enrollment ? ['email', 'password', 'other', 'manual', 'seed', 'code', 'complete', 'kmsi'] : ['email', 'password', 'code', 'kmsi'];
   const pages = {
     email: '<h1>Sign in</h1><input name="loginfmt" type="email"><button id="idSIButton9">Next</button>',
@@ -21,6 +21,10 @@ function loginPage(enrollment) {
     complete: '<h1>You\'re all set</h1><button>Done</button>',
     kmsi: '<h1>Stay signed in?</h1><button id="idBtn_Back">No</button>',
   };
+  if (externalIdentity) {
+    pages.email = '<h1>Sign in</h1><input name="username" type="text"><button type="submit" id="usernamePrimaryButton">Next</button><button type="button" id="createAccount">Create account</button>';
+    pages.password = '<h1>Enter password</h1><input name="password" type="password"><button type="submit" id="passwordPrimaryButton">Sign in</button>';
+  }
   return `<!doctype html><body><script>
     const stages=${JSON.stringify(stages)},pages=${JSON.stringify(pages)};let index=0;
     function draw(){
@@ -38,7 +42,7 @@ function loginPage(enrollment) {
   </script></body>`;
 }
 
-async function syntheticRoutes(cdp, enrollment = true) {
+async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false} = {}) {
     const state = {enrollment, authenticated: false, submitted: [], transportErrors: []};
     const {submitted, transportErrors} = state;
     const paused = request => {
@@ -66,7 +70,7 @@ async function syntheticRoutes(cdp, enrollment = true) {
         } else if (url.origin === IDP && state.sso) {
           state.authenticated = true;status=302;body='';
           extraHeaders=[{name:'Location',value:APP+'/home'}];
-        } else if (url.origin === IDP) body = loginPage(state.enrollment);
+        } else if (url.origin === IDP) body = loginPage(state.enrollment, externalIdentity);
         else {status = 404; body = 'unknown synthetic route';}
         await cdp.send('Fetch.fulfillRequest', {requestId: request.requestId, responseCode: status,
           responseHeaders: [{name: 'Content-Type', value: type},...extraHeaders], body: Buffer.from(body).toString('base64')});
@@ -76,6 +80,41 @@ async function syntheticRoutes(cdp, enrollment = true) {
     await cdp.send('Fetch.enable', {patterns: [{urlPattern: '*'}]});
     return state;
 }
+
+test('trusted startup redirect continues through external-identity controls in a sandboxed browser',
+  {skip: !process.env.CHROME_BIN, timeout: 45000}, async t => {
+    const fixture = await widgetFixture('react');
+    const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-external-identity-'));
+    let complete = false;
+    t.after(async () => {
+      await fixture.close();
+      if (complete) fs.rmSync(evidenceRoot, {recursive: true, force: true});
+      else t.diagnostic('Retained synthetic failure evidence: ' + evidenceRoot);
+    });
+    const synthetic = await syntheticRoutes(fixture.session.cdp, false, {externalIdentity: true});
+    await fixture.session.navigate(APP + '/home');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !await fixture.session.eval('document.readyState === "complete"'))
+      await new Promise(resolve => setTimeout(resolve, 50));
+    const verifier = createPrincipalVerifier(fixture.session, {origin: APP, actor: 'member',
+      generation: fixture.browserSession.generation, probe: '/principal', expected: {'user.email': 'member@example.invalid'}});
+    let probes = 0;
+    const result = await new EntraLogin(fixture.session, {appOrigin: APP, idpOrigins: [IDP], evidenceRoot,
+      credentials: async () => ({username: 'member@example.invalid', password: 'synthetic-browser-password', totpSecret: 'JBSWY3DPEHPK3PXP'}),
+      beforeSubmit: async () => true,
+      verifyPrincipal: async () => {
+        if (++probes === 1) {
+          await fixture.session.navigate(IDP + '/login');
+          const {EntraStop} = require(path.join(browserRoot, 'entra-flow.js'));
+          throw new EntraStop('principal_observation_deadline');
+        }
+        return verifier();
+      }}).run();
+    assert.equal(result.status, 'verified', JSON.stringify(result));
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    assert.equal(probes, 2); assert.deepEqual(synthetic.transportErrors, []);
+    complete = true;
+  });
 
 test('real sandboxed browser uses the same Entra flow for login, enrollment and existing-session reuse',
   {skip: !process.env.CHROME_BIN, timeout: 60000}, async t => {

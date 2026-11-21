@@ -45,7 +45,7 @@ function inspectDocument() {
     inputs: [...document.querySelectorAll('input:not([type=hidden])')].filter(visible).map(e =>
       ({type: e.type, name: e.name, id: e.id, im: e.getAttribute('inputmode')})),
     links: [...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(visible).map(e =>
-      ({id: e.id, txt: (e.innerText || e.value || '').trim().slice(0, 150)})),
+      ({id: e.id, type: e.type || null, txt: (e.innerText || e.value || '').trim().slice(0, 150)})),
     // Private working state only; it never enters the public receipt.
     body: (document.body?.innerText || '').slice(0, 20000),
   };
@@ -58,8 +58,9 @@ function safeScreen(snap, config) {
   return {stage: classifyStage(snap, config), origin: snap.origin || null,
     path: typeof snap.path === 'string' ? snap.path.split(/[?#]/)[0].slice(0, 200) : null,
     ready: snap.ready, inputTypes: [...new Set((snap.inputs || []).map(x => x.type))],
-    passwordFieldPresent: (snap.inputs || []).some(x => x.name === 'passwd'),
-    emailFieldPresent: (snap.inputs || []).some(x => x.name === 'loginfmt'),
+    passwordFieldPresent: (snap.inputs || []).some(x => x.type === 'password'),
+    emailFieldPresent: (snap.inputs || []).some(x => x.name === 'loginfmt' ||
+      (x.name === 'username' && ['text', 'email'].includes(x.type))),
     serviceErrorCodes: [...new Set((snap.body || '').match(/AADSTS\d+/g) || [])].slice(0, 5)};
 }
 
@@ -373,18 +374,40 @@ class EntraLogin {
           throw new EntraStop('application_context_unestablished');
       }
       if (initial.origin === o.appOrigin && initial.ready === 'complete') {
-        const existing = await call(() => o.verifyPrincipal(), 'principal_observation_deadline', o.principalTimeoutMs);
+        let existing, probeError;
+        try {existing = await call(() => o.verifyPrincipal(), 'principal_observation_deadline', o.principalTimeoutMs);}
+        catch (error) {
+          if (!(error instanceof EntraStop) || error.code !== 'principal_observation_deadline') throw error;
+          probeError = error; existing = {state: 'unknown'};
+        }
         retainPrincipalObservation(existing);
         if (existing?.state === 'valid') {
           const after = await inspect();
           if (after.ready !== 'complete' || after.origin !== o.appOrigin) throw new EntraStop('application_context_changed');
           return await completeVerified({status: 'verified', reused: true, principal: existing.principal});
         }
-        if (existing?.state === 'context_changed') {
-          journal.record({kind: 'principal_context_changed', dispatched: false});
-          initial = await inspect();
-          if (initial.ready !== 'complete' || !o.idpOrigins.includes(initial.origin))
-            throw new EntraStop('application_context_changed');
+        if (['context_changed', 'unknown'].includes(existing?.state)) {
+          let after = await inspect();
+          if (o.idpOrigins.includes(after.origin)) {
+            // A session probe can lose its execution context when the app's
+            // own sign-in redirect commits. Continue only after observing the
+            // configured IdP fully loaded; never equate an unknown probe with
+            // an expired session or retry the probe/credential submission.
+            const deadline = Math.min(overallDeadline, Date.now() + Math.min(o.transitionMs, o.prepMs));
+            while (after.ready !== 'complete' && o.idpOrigins.includes(after.origin) && Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 100));
+              after = await inspect();
+            }
+            if (Date.now() >= deadline || after.ready !== 'complete' || !o.idpOrigins.includes(after.origin))
+              throw new EntraStop('application_context_changed');
+            journal.record({kind: 'principal_context_changed', verification: existing.state,
+              credentialActions: 0, ...(probeError ? {probeError: probeError.code} : {})});
+            initial = after;
+          } else {
+            if (probeError) throw probeError;
+            if (existing.state === 'context_changed') throw new EntraStop('application_context_changed');
+            return await finishResult({status: 'principal_not_verified', verification: existing.state});
+          }
         } else if (!['invalid', 'missing'].includes(existing?.state))
           return await finishResult({status: 'principal_not_verified', verification: existing?.state || 'unknown'});
       }

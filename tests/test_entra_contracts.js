@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const root = process.env.FORM_BROWSER_MODULE_ROOT || path.join(__dirname, '../src/treadway/browser');
-const {runPrep, runFinish} = require(path.join(root, 'entra-flow.js'));
+const {runPrep, runFinish, EntraStop} = require(path.join(root, 'entra-flow.js'));
 const {EntraLogin, totp, createPrincipalVerifier} = require(path.join(root, 'entra.js'));
 const {AttemptEvidence} = require(path.join(root, 'evidence.js'));
 const {seedStore} = require(path.join(root, 'entra-runner.js'));
@@ -148,6 +148,37 @@ test('slow email-to-password transition uses one submission and a bounded observ
   assert.equal(result.status, 'ready_to_submit');
   assert.equal(io.calls.filter(x => x[0] === 'click').length, 1);
 });
+
+test('external-identity username and password controls use their observed unique submit buttons', async () => {
+  const email = page('Sign in', [{type: 'text', name: 'username'}], [
+    {id: 'usernamePrimaryButton', type: 'submit', txt: 'Next'},
+    {id: 'createAccount', type: 'button', txt: 'Create account'},
+  ]);
+  const password = page('Enter password', [{type: 'password', name: 'password'}], [
+    {id: 'passwordPrimaryButton', type: 'submit', txt: 'Sign in'},
+  ]);
+  const io = fake(email, [password, ARRIVED]);
+  assert.equal((await runPrep(io, ctx)).status, 'ready_to_submit');
+  assert.deepEqual(io.calls, [['fill', 'input[name=username]'], ['click', '[id="usernamePrimaryButton"]'],
+    ['fill', 'input[type=password]']]);
+  assert.equal((await runFinish(io, ctx)).status, 'verified');
+  assert.equal(io.calls.filter(x => x[0] === 'click').length, 2);
+  assert.deepEqual(io.calls.at(-1), ['click', '[id="passwordPrimaryButton"]']);
+});
+
+test('ambiguous external-identity controls stop before resolving or entering a password', async () => {
+  for (const [inputs, links] of [
+    [[{type: 'password'}, {type: 'password'}], [{id: 'submit', type: 'submit'}]],
+    [[{type: 'password'}], [{id: 'first', type: 'submit'}, {id: 'second', type: 'submit'}]],
+  ]) {
+    const io = fake(page('Enter password', inputs, links)); let reads = 0;
+    io.password = async () => {reads++; return ctx.password;};
+    await assert.rejects(runPrep(io, ctx), stops('credential_controls_ambiguous'));
+    assert.equal(reads, 0); assert.equal(io.calls.length, 0);
+    await assert.rejects(runFinish(io, ctx), stops('credential_controls_ambiguous'));
+    assert.equal(reads, 0); assert.equal(io.calls.length, 0);
+  }
+});
 test('same finish handles first-login Other app, manual seed, verification and app arrival', async () => {
   const other = page('Keep your account secure', [], [{txt: 'Set up a different authentication app'}]);
   const manual = page('Scan the QR code', [], [{txt: "Can't scan the QR code?"}]);
@@ -237,6 +268,43 @@ test('a valid application with IdP-like prose reuses without credential resoluti
     credentials: async () => {throw new Error('must not resolve');}, verifyPrincipal: async () => ({state: 'valid', principal: {id: 'member'}}), beforeSubmit: async () => false});
   const receipt = await flow.run();
   assert.equal(receipt.status, 'verified'); assert.equal(receipt.reused, true);
+});
+
+test('initial principal observation interrupted by a trusted IdP redirect waits for the loaded screen', async t => {
+  for (const outcome of ['deadline', 'unknown', 'context_changed']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-initial-redirect-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    let redirected = false, observations = 0, accounts = 0, probes = 0;
+    const session = {cdp: {send: async () => ({result: {value: redirected
+      ? {...PW, ready: ++observations === 1 ? 'loading' : 'complete'} : ARRIVED}})}};
+    const result = await new EntraLogin(session, {appOrigin: APP, idpOrigins: [IDP], evidenceRoot: dir,
+      account: async () => {accounts++; throw new EntraStop('fixture_account_checkpoint');},
+      credentials: async () => {throw new Error('must not resolve password');}, beforeSubmit: async () => false,
+      verifyPrincipal: async () => {
+        probes++; redirected = true;
+        if (outcome === 'deadline') throw new EntraStop('principal_observation_deadline');
+        return {state: outcome};
+      }}).run();
+    assert.equal(result.status, 'fixture_account_checkpoint', JSON.stringify(result));
+    assert.equal(accounts, 1); assert.equal(probes, 1);
+    assert.equal(result.diagnostic.actions.length, 0);
+  }
+});
+
+test('an unknown initial principal never resolves credentials on an unchanged or untrusted origin', async t => {
+  for (const origin of [APP, 'https://foreign.example.invalid']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-initial-unknown-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    let redirected = false, reads = 0;
+    const session = {cdp: {send: async () => ({result: {value: {...ARRIVED, origin: redirected ? origin : APP}}})}};
+    const result = await new EntraLogin(session, {appOrigin: APP, evidenceRoot: dir,
+      account: async () => {reads++; return {username: ctx.email};},
+      credentials: async () => {reads++; return {username: ctx.email, password: ctx.password};},
+      beforeSubmit: async () => true,
+      verifyPrincipal: async () => {redirected = true; return {state: 'unknown'};}}).run();
+    assert.equal(result.status, 'principal_not_verified'); assert.equal(reads, 0);
+    assert.equal(result.diagnostic.actions.length, 0);
+  }
 });
 
 test('optional mask cleanup failure terminates once with a retained receipt and no credential action', async t => {
