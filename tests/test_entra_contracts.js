@@ -102,6 +102,25 @@ test('incomplete principal response metadata reaches the retained receipt withou
   assert.equal(retained.diagnostic.principalObservation.complete, true);
 });
 
+test('explicit observation budgets reach the read-only CDP boundary and preserve unknown principal state', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-observation-budget-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const budgets = [];
+  const session = {cdp: {send: async (method, params, budget) => {
+    budgets.push(budget.timeoutMs); return {result: {value: ARRIVED}};
+  }}};
+  const options = {appOrigin: APP, evidenceRoot: dir, observationTimeoutMs: 10000,
+    credentials: async () => {throw new Error('must not resolve');},
+    verifyPrincipal: async () => ({state: 'unknown', observation: {status: 200, complete: true}}),
+    beforeSubmit: async () => false};
+  const result = await new EntraLogin(session, options).run();
+  assert.equal(result.status, 'principal_not_verified');
+  assert.deepEqual(budgets, [10000, 10000]);
+  assert.equal(result.diagnostic.principalVerification, 'unknown');
+  for (const observationTimeoutMs of [0, -1, true, '10000', 60001, Infinity])
+    assert.throws(() => new EntraLogin(session, {...options, observationTimeoutMs}), /bounded_observation_timeout/);
+});
+
 test('prep rechecks trusted origin after password readiness; no password entry on redirect', async () => {
   const io = fake(PW); io.waitReady = async () => io.set(foreign(PW));
   await assert.rejects(runPrep(io, ctx), stops('untrusted_idp_origin'));

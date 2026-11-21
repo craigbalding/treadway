@@ -138,7 +138,8 @@ async function bounded(callback, milliseconds, code) {
 class EntraLogin {
   constructor(session, {appOrigin, signinUrl, idpOrigins = ['https://login.microsoftonline.com', 'https://mysignins.microsoft.com'],
     account, credentials, verifyPrincipal, principal, beforeSubmit, totpStore, codeProvider, prepMs = 90000,
-    transitionMs = 30000, postSubmitMs = 150000, evidenceRoot, screenshotMask = 'none', exportCookies = false, onDiagnostic} = {}) {
+    transitionMs = 30000, postSubmitMs = 150000, observationTimeoutMs = 3000,
+    evidenceRoot, screenshotMask = 'none', exportCookies = false, onDiagnostic} = {}) {
     if (!verifyPrincipal && principal) verifyPrincipal = createPrincipalVerifier(session, {...principal, origin: appOrigin});
     if (!session?.cdp || !httpsOrigin(appOrigin) || !Array.isArray(idpOrigins) || !idpOrigins.length || !idpOrigins.every(httpsOrigin) ||
         typeof credentials !== 'function' || account !== undefined && typeof account !== 'function'
@@ -146,6 +147,8 @@ class EntraLogin {
       throw new Error('explicit_entra_session_origins_credentials_verifier_and_submission_guard_required');
     if (signinUrl && ![appOrigin, ...idpOrigins].includes(new URL(signinUrl).origin)) throw new Error('signin_origin_differs');
     if (![prepMs, transitionMs, postSubmitMs].every(n => Number.isSafeInteger(n) && n > 0 && n <= 300000)) throw new Error('bounded_entra_deadlines_required');
+    if (!Number.isSafeInteger(observationTimeoutMs) || observationTimeoutMs <= 0 || observationTimeoutMs > 60000)
+      throw new Error('bounded_observation_timeout_required');
     if (principal?.timeoutMs !== undefined && (!Number.isSafeInteger(principal.timeoutMs) || principal.timeoutMs <= 0 || principal.timeoutMs > 60000))
       throw new Error('bounded_principal_probe_timeout_required');
     if (!['none', 'credentials'].includes(screenshotMask)) throw new Error('explicit_screenshot_mask_policy_required');
@@ -154,7 +157,7 @@ class EntraLogin {
       throw new Error('cookie_export_actor_generation_required');
     this.session = session;
     this.options = {appOrigin, signinUrl: signinUrl || appOrigin, idpOrigins: [...idpOrigins], account, credentials, verifyPrincipal,
-      beforeSubmit, totpStore, codeProvider, prepMs, transitionMs, postSubmitMs, evidenceRoot, screenshotMask,
+      beforeSubmit, totpStore, codeProvider, prepMs, transitionMs, postSubmitMs, observationTimeoutMs, evidenceRoot, screenshotMask,
       exportCookies, cookieBinding: principal && {actor: principal.actor, generation: principal.generation},
       principalTimeoutMs: principal?.timeoutMs === undefined ? 31000 : principal.timeoutMs + 1000, onDiagnostic};
     this.running = false;
@@ -186,6 +189,8 @@ class EntraLogin {
     const config = {...o, returnHost: new URL(o.appOrigin).host};
     const diagnostic = {phase, lastScreen: null, transitions, actions};
     const retainPrincipalObservation = result => {
+      diagnostic.principalVerification = ['valid', 'invalid', 'missing', 'mismatch', 'unknown', 'context_changed'].includes(result?.state)
+        ? result.state : 'unknown';
       const value = result?.observation;
       if (!value || typeof value !== 'object') return;
       diagnostic.principalObservation = {
@@ -223,7 +228,8 @@ class EntraLogin {
         throw new EntraStop('screenshot_mask_cleanup_incomplete');
       }
     };
-    const evaluate = async (expression, timeoutMs = 3000) => {
+    const evaluate = async (expression, timeoutMs = o.observationTimeoutMs) => {
+      timeoutMs = Math.max(1, Math.min(timeoutMs, overallDeadline - Date.now()));
       let r;
       try {r = await this.session.cdp.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, {timeoutMs});}
       catch (error) {
