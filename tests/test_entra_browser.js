@@ -9,7 +9,7 @@ const {widgetFixture, browserRoot} = require('./browser-fixture.js');
 const {EntraLogin, createPrincipalVerifier, totp} = require(path.join(browserRoot, 'entra.js'));
 
 const APP = 'https://workboard.example.invalid', IDP = 'https://idp.example.invalid';
-function loginPage(enrollment, externalIdentity = false) {
+function loginPage(enrollment, externalIdentity = false, retainedAutofill = false) {
   const stages = enrollment ? ['email', 'password', 'other', 'manual', 'seed', 'code', 'complete', 'kmsi'] : ['email', 'password', 'code', 'kmsi'];
   const pages = {
     email: '<h1>Sign in</h1><input name="loginfmt" type="email"><button id="idSIButton9">Next</button>',
@@ -26,9 +26,13 @@ function loginPage(enrollment, externalIdentity = false) {
     pages.password = '<h1>Enter password</h1><input name="password" type="password"><button type="submit" id="passwordPrimaryButton">Sign in</button>';
   }
   return `<!doctype html><body><script>
-    const stages=${JSON.stringify(stages)},pages=${JSON.stringify(pages)};let index=0;
+    const stages=${JSON.stringify(stages)},pages=${JSON.stringify(pages)},retainedAutofill=${retainedAutofill};let index=0;
     function draw(){
       const stage=stages[index];document.body.innerHTML=pages[stage];
+      if(retainedAutofill && ['email','password'].includes(stage)) {
+        const field=stage==='email'?'<input name="passwd" type="password" style="opacity:0">':'<div aria-hidden="true"><input name="loginfmt" type="text"></div>';
+        document.body.insertAdjacentHTML('beforeend',field);
+      }
       document.querySelector('button').onclick=async()=>{
         if(stage==='password'||stage==='code'){
           const value=document.querySelector('input').value;
@@ -42,7 +46,7 @@ function loginPage(enrollment, externalIdentity = false) {
   </script></body>`;
 }
 
-async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false, deferredSigninMs = 0} = {}) {
+async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false, deferredSigninMs = 0, retainedAutofill = false} = {}) {
     const state = {enrollment, authenticated: false, submitted: [], transportErrors: []};
     const {submitted, transportErrors} = state;
     const paused = request => {
@@ -72,7 +76,7 @@ async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false
         } else if (url.origin === IDP && state.sso) {
           state.authenticated = true;status=302;body='';
           extraHeaders=[{name:'Location',value:APP+'/home'}];
-        } else if (url.origin === IDP) body = loginPage(state.enrollment, externalIdentity);
+        } else if (url.origin === IDP) body = loginPage(state.enrollment, externalIdentity, retainedAutofill);
         else {status = 404; body = 'unknown synthetic route';}
         await cdp.send('Fetch.fulfillRequest', {requestId: request.requestId, responseCode: status,
           responseHeaders: [{name: 'Content-Type', value: type},...extraHeaders], body: Buffer.from(body).toString('base64')});
@@ -104,6 +108,29 @@ test('delayed automatic startup redirect uses classic workforce login and TOTP a
       verifyPrincipal: async () => {const r = await verifier(); initialState ??= r.state; return r;},
     }).run();
     assert.equal(initialState, 'unknown');
+    assert.equal(result.status, 'verified', JSON.stringify(result));
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    assert.deepEqual(synthetic.transportErrors, []);
+    complete = true;
+  });
+
+test('retained invisible autofill fields do not stall workforce email/password transitions',
+  {skip: !process.env.CHROME_BIN, timeout: 45000}, async t => {
+    const fixture = await widgetFixture('react');
+    const evidenceRoot = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'treadway-retained-autofill-'));
+    let complete = false;
+    t.after(async () => {
+      await fixture.close();
+      if (complete) fs.rmSync(evidenceRoot, {recursive: true, force: true});
+      else t.diagnostic('Retained synthetic failure evidence: ' + evidenceRoot);
+    });
+    const synthetic = await syntheticRoutes(fixture.session.cdp, false, {retainedAutofill: true});
+    const verifier = createPrincipalVerifier(fixture.session, {origin: APP, actor: 'member',
+      generation: fixture.browserSession.generation, probe: '/principal', expected: {'user.email': 'member@example.invalid'}});
+    const result = await new EntraLogin(fixture.session, {appOrigin: APP, signinUrl: APP + '/sign-in',
+      idpOrigins: [IDP], evidenceRoot, transitionMs: 1500,
+      credentials: async () => ({username: 'member@example.invalid', password: 'synthetic-browser-password', totpSecret: 'JBSWY3DPEHPK3PXP'}),
+      beforeSubmit: async () => true, verifyPrincipal: verifier}).run();
     assert.equal(result.status, 'verified', JSON.stringify(result));
     assert.deepEqual(synthetic.submitted, ['password', 'totp']);
     assert.deepEqual(synthetic.transportErrors, []);

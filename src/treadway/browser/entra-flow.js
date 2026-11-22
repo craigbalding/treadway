@@ -18,6 +18,7 @@
 // each wait observes the actual expected next condition, and a timeout STOPS the
 // action rather than letting the loop resubmit without observed progression.
 const { classifyStage, STOP_STAGES } = require('./entra-pages.js');
+const {isVisibleControl} = require('./entra-visible.js');
 const SUBMIT = '#idSIButton9';
 
 // Trusted-origin gate: credential/MFA actions run ONLY on an exact configured HTTPS IdP
@@ -81,7 +82,7 @@ const BODY = `((document.body&&document.body.innerText)||'')`;
 function nextStagePredicate(ctx, previous) {
   // Use the same classifier for progress: SSO may bypass password entirely.
   return `(()=>{const has=(inputs,pred)=>(inputs||[]).some(pred);const classify=${classifyStage.toString()};
-    const visible=e=>!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+    const visible=${isVisibleControl.toString()};
     const stage=classify({origin:location.origin,path:location.pathname,body:${BODY},
       inputs:[...document.querySelectorAll('input')].filter(visible).map(e=>({type:e.type,name:e.name,id:e.id,im:e.getAttribute('inputmode')})),
       links:[...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(visible).map(e=>({id:e.id,txt:e.innerText||e.value||''}))},

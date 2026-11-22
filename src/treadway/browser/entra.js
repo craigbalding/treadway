@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {runPrep, runFinish, EntraStop} = require('./entra-flow.js');
 const {classifyStage} = require('./entra-pages.js');
+const {isVisibleControl} = require('./entra-visible.js');
 const {inspectErrorIsDisconnect} = require('./entra-adapter-errors.js');
 const {AttemptEvidence} = require('./evidence.js');
 const {ActorBrowser} = require('./actors.js');
@@ -37,21 +38,20 @@ function totp(secret, time = Date.now()) {
 
 function inspectDocument() {
   if (!window.__treadwayEntraDocument) window.__treadwayEntraDocument = [...crypto.getRandomValues(new Uint32Array(4))].map(x => x.toString(16)).join('-');
-  const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
   return {
     documentId: window.__treadwayEntraDocument,
     origin: location.origin, host: location.host, path: location.pathname,
     ready: document.readyState,
-    inputs: [...document.querySelectorAll('input:not([type=hidden])')].filter(visible).map(e =>
+    inputs: [...document.querySelectorAll('input:not([type=hidden])')].filter(isVisibleControl).map(e =>
       ({type: e.type, name: e.name, id: e.id, im: e.getAttribute('inputmode')})),
-    links: [...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(visible).map(e =>
+    links: [...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(isVisibleControl).map(e =>
       ({id: e.id, type: e.type || null, txt: (e.innerText || e.value || '').trim().slice(0, 150)})),
     // Private working state only; it never enters the public receipt.
     body: (document.body?.innerText || '').slice(0, 20000),
   };
 }
 
-const pagePrelude = `const has=(inputs,pred)=>(inputs||[]).some(pred);const classifyStage=${classifyStage.toString()};const inspect=${inspectDocument.toString()};`;
+const pagePrelude = `const has=(inputs,pred)=>(inputs||[]).some(pred);const isVisibleControl=${isVisibleControl.toString()};const classifyStage=${classifyStage.toString()};const inspect=${inspectDocument.toString()};`;
 
 function safeScreen(snap, config) {
   if (!snap) return null;
@@ -286,11 +286,11 @@ class EntraLogin {
         if(Date.now()>=b.deadline)return {error:'transition_deadline'};
         if(s.documentId!==b.documentId||s.origin!==b.origin||s.ready!=='complete'||classifyStage(s,b.config)!==b.stage)return {error:'screen_changed'};
         ${kind === 'fill' ? `const fields=[...document.querySelectorAll(${JSON.stringify(selector)})];
-          if(fields.length!==1||!fields[0].getClientRects().length||getComputedStyle(fields[0]).visibility==='hidden')return {error:'credential_controls_ambiguous'};
+          if(fields.length!==1||!isVisibleControl(fields[0]))return {error:'credential_controls_ambiguous'};
           return (${fillSource})(${JSON.stringify({origin: b.origin, selector, value})});` : ''}
         ${kind === 'readSeed' ? `const account=s.body.match(/Account name:\\s*([^\\n\\r]+)/i);if(!account)return {error:'enrollment_account_unobserved'};if(account[1].trim().toLowerCase()!==b.username.toLowerCase())return {error:'enrollment_account_differs'};const m=s.body.match(/Secret key:\\s*([A-Z2-7 ]{16,128})/i);return {secret:m?m[1].replace(/\\s+/g,''):null};` : ''}
         ${['click', 'tile', 'text'].includes(kind) ? `let es=${kind === 'click' ? `Array.from(document.querySelectorAll(${JSON.stringify(selector)}))` : kind === 'tile' ? `Array.from(document.querySelectorAll('[data-test-id]')).filter(e=>e.getAttribute('data-test-id')===${JSON.stringify(value)})` : `Array.from(document.querySelectorAll('button,a,[role=button],input[type=submit]')).filter(e=>new RegExp(${JSON.stringify(value?.source)},${JSON.stringify(value?.flags)}).test((e.innerText||e.value||'').trim()))`};
-          es=es.filter(e=>e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
+          es=es.filter(e=>isVisibleControl(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
           if(es.length!==1)return {clicked:false,ambiguous:es.length>1};es[0].click();return {clicked:true};` : ''}
       })()`;
       const entry = {operation: kind, stage: b.stage, atMs: Date.now() - started, dispatch: 'unknown'};

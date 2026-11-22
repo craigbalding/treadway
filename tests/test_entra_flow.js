@@ -39,13 +39,13 @@ function qs(page, sel) {
   return null;
 }
 function evalPredicate(page, predicate) {
-  const element=value=>({...value,getClientRects:()=>[{}],getAttribute:name=>name==='inputmode'?value.im:null,
+  const element=value=>({...value,getClientRects:()=>[{width:100,height:20}],getAttribute:name=>name==='inputmode'?value.im:null,
     innerText:value.txt||''});
   const document = { querySelector: s => qs(page, s), body: { innerText: page.body || '' },
     querySelectorAll:selector=>(selector==='input'?page.inputs||[]:page.links||[]).map(element)};
   const location = { host: page.host || '', origin: page.origin || '', pathname:page.path||'' };
   return !!(new Function('document', 'location','getComputedStyle', 'return (' + predicate + ')'))(
-    document, location,()=>({visibility:'visible'}));
+    document, location,()=>({visibility:'visible',display:'block',opacity:'1'}));
 }
 
 function fakeIO(page0, clicks = [], tiles = [], clock0 = 10000) {
