@@ -42,7 +42,7 @@ function loginPage(enrollment, externalIdentity = false) {
   </script></body>`;
 }
 
-async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false} = {}) {
+async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false, deferredSigninMs = 0} = {}) {
     const state = {enrollment, authenticated: false, submitted: [], transportErrors: []};
     const {submitted, transportErrors} = state;
     const paused = request => {
@@ -50,8 +50,8 @@ async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false
         const url = new URL(request.request.url);
         let body, status = 200, type = 'text/html', extraHeaders = [];
         if (url.origin === APP && url.pathname === '/principal') {
-          type = 'application/json'; status = state.authenticated ? 200 : 401;
-          body = state.authenticated ? JSON.stringify({user: {email: 'member@example.invalid'}, access_token: 'synthetic-private-token'}) : '{}';
+          type = 'application/json'; status = state.authenticated || deferredSigninMs ? 200 : 401;
+          body = state.authenticated ? JSON.stringify({user: {email: 'member@example.invalid'}, access_token: 'synthetic-private-token'}) : deferredSigninMs ? 'null' : '{}';
         } else if (url.origin === APP && url.pathname === '/home') {
           body = '<h1>Workboard</h1><p>No locked tasks</p>';
           if(state.authenticated) extraHeaders = [
@@ -59,7 +59,9 @@ async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false
             {name: 'Set-Cookie', value: 'session=synthetic-api-cookie; Path=/api; Secure; HttpOnly; SameSite=Strict'},
             {name: 'Set-Cookie', value: 'preference=synthetic-preference; Path=/; Secure'}];
         }
-        else if (url.origin === APP) body = state.authenticated ? '<h1>Workboard</h1><p>No locked tasks</p>' : `<script>location.href=${JSON.stringify(IDP + '/login')}</script>`;
+        else if (url.origin === APP) body = state.authenticated ? '<h1>Workboard</h1><p>No locked tasks</p>' : deferredSigninMs
+          ? `<p>Loading</p><script>const originalFetch=window.fetch;window.fetch=async(...args)=>{const response=await originalFetch.apply(window,args);if(new URL(args[0],location.href).pathname==='/principal')setTimeout(()=>{location.href=${JSON.stringify(IDP + '/login')}},${deferredSigninMs});return response;};</script>`
+          : `<script>location.href=${JSON.stringify(IDP + '/login')}</script>`;
         else if (url.origin === IDP && url.pathname === '/submitted') {
           const submission=JSON.parse(request.request.postData);submitted.push(submission.kind);
           const accepted=submission.kind==='password'?submission.value==='synthetic-browser-password':
@@ -80,6 +82,33 @@ async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false
     await cdp.send('Fetch.enable', {patterns: [{urlPattern: '*'}]});
     return state;
 }
+
+test('delayed automatic startup redirect uses classic workforce login and TOTP after an unknown null probe',
+  {skip: !process.env.CHROME_BIN, timeout: 60000}, async t => {
+    const fixture = await widgetFixture('react');
+    const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-delayed-workforce-'));
+    let complete = false;
+    t.after(async () => {
+      await fixture.close();
+      if (complete) fs.rmSync(evidenceRoot, {recursive: true, force: true});
+      else t.diagnostic('Retained synthetic failure evidence: ' + evidenceRoot);
+    });
+    const synthetic = await syntheticRoutes(fixture.session.cdp, false, {deferredSigninMs: 2000});
+    const verifier = createPrincipalVerifier(fixture.session, {origin: APP, actor: 'member',
+      generation: fixture.browserSession.generation, probe: '/principal', expected: {'user.email': 'member@example.invalid'}});
+    let initialState;
+    const result = await new EntraLogin(fixture.session, {appOrigin: APP, signinUrl: APP + '/sign-in',
+      idpOrigins: [IDP], evidenceRoot,
+      credentials: async () => ({username: 'member@example.invalid', password: 'synthetic-browser-password', totpSecret: 'JBSWY3DPEHPK3PXP'}),
+      beforeSubmit: async () => true,
+      verifyPrincipal: async () => {const r = await verifier(); initialState ??= r.state; return r;},
+    }).run();
+    assert.equal(initialState, 'unknown');
+    assert.equal(result.status, 'verified', JSON.stringify(result));
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    assert.deepEqual(synthetic.transportErrors, []);
+    complete = true;
+  });
 
 test('trusted startup redirect continues through external-identity controls in a sandboxed browser',
   {skip: !process.env.CHROME_BIN, timeout: 45000}, async t => {

@@ -310,6 +310,45 @@ test('initial principal observation interrupted by a trusted IdP redirect waits 
   }
 });
 
+test('a delayed trusted startup redirect may follow an unknown complete app probe without retrying it', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-delayed-startup-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  let probed = false, reads = 0, probes = 0, observations = 0;
+  const session = {cdp: {send: async () => ({result: {value:
+    probed && ++observations >= 3 ? PW : ARRIVED}})}};
+  const result = await new EntraLogin(session, {appOrigin: APP, signinUrl: APP + '/sign-in',
+    idpOrigins: [IDP], evidenceRoot: dir, transitionMs: 1000,
+    account: async () => {reads++; throw new EntraStop('fixture_account_checkpoint');},
+    credentials: async () => {throw new Error('must not resolve password');},
+    beforeSubmit: async () => false,
+    verifyPrincipal: async () => {probes++; probed = true;
+      return {state: 'unknown', observation: {status: 200, complete: true}};},
+  }).run();
+  assert.equal(result.status, 'fixture_account_checkpoint', JSON.stringify(result));
+  assert.equal(probes, 1); assert.equal(reads, 1);
+  assert.equal(result.diagnostic.actions.length, 0);
+});
+
+test('startup grace never resolves credentials while the app stays put or reaches an untrusted origin', async t => {
+  for (const origin of [APP, 'https://foreign.example.invalid']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-startup-grace-refusal-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    let probed = false, reads = 0, probes = 0;
+    const session = {cdp: {send: async () => ({result: {value: {...ARRIVED, origin: probed ? origin : APP}}})}};
+    const result = await new EntraLogin(session, {appOrigin: APP, signinUrl: APP + '/sign-in',
+      evidenceRoot: dir, transitionMs: 20,
+      account: async () => {reads++; return {username: ctx.email};},
+      credentials: async () => {reads++; return {username: ctx.email, password: ctx.password};},
+      beforeSubmit: async () => true,
+      verifyPrincipal: async () => {probes++; probed = true;
+        return {state: 'unknown', observation: {status: 200, complete: true}};},
+    }).run();
+    assert.equal(result.status, 'principal_not_verified');
+    assert.equal(probes, 1); assert.equal(reads, 0);
+    assert.equal(result.diagnostic.actions.length, 0);
+  }
+});
+
 test('an unknown initial principal never resolves credentials on an unchanged or untrusted origin', async t => {
   for (const origin of [APP, 'https://foreign.example.invalid']) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-initial-unknown-'));

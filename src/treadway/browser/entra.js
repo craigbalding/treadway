@@ -396,16 +396,25 @@ class EntraLogin {
         }
         if (['context_changed', 'unknown'].includes(existing?.state)) {
           let after = await inspect();
+          const deadline = Math.min(overallDeadline, Date.now() + Math.min(o.transitionMs, o.prepMs));
+          // A configured sign-in entry may start its automatic IdP redirect
+          // after the app document is complete and its first probe returns200
+          // without a principal. Observe that hop without retrying the probe,
+          // treating unknown as invalid, navigating, or resolving credentials.
+          const awaitStartupRedirect = existing.state === 'unknown' &&
+            existing.observation?.status === 200 && existing.observation.complete === true &&
+            o.signinUrl !== o.appOrigin && after.origin === o.appOrigin;
+          while (Date.now() < deadline &&
+              ((awaitStartupRedirect && after.origin === o.appOrigin) ||
+               (o.idpOrigins.includes(after.origin) && after.ready !== 'complete'))) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            after = await inspect();
+          }
           if (o.idpOrigins.includes(after.origin)) {
             // A session probe can lose its execution context when the app's
             // own sign-in redirect commits. Continue only after observing the
             // configured IdP fully loaded; never equate an unknown probe with
             // an expired session or retry the probe/credential submission.
-            const deadline = Math.min(overallDeadline, Date.now() + Math.min(o.transitionMs, o.prepMs));
-            while (after.ready !== 'complete' && o.idpOrigins.includes(after.origin) && Date.now() < deadline) {
-              await new Promise(resolve => setTimeout(resolve, 100));
-              after = await inspect();
-            }
             if (Date.now() >= deadline || after.ready !== 'complete' || !o.idpOrigins.includes(after.origin))
               throw new EntraStop('application_context_changed');
             journal.record({kind: 'principal_context_changed', verification: existing.state,
