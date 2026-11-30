@@ -51,6 +51,7 @@ before any retry; raising a budget does not authorise replaying a mutation.
 | --- | --- |
 | Learn from runnable examples | [Walkthroughs](references/WALKTHROUGH.md) |
 | Map forms, choices, dates, editing or transfers | [Recipes](references/RECIPES.md) |
+| Disambiguate options, declarations or actions | [Choice specificity](references/SPECIFICITY.md) |
 | Separate participants or reuse profiles | [Sessions](references/SESSIONS.md) |
 | Use an operator-supplied Browserless service | [Remote browsers](references/REMOTE-BROWSERS.md) |
 | Resolve credentials or use a vault | [Credentials](references/CREDENTIALS.md) |
@@ -65,6 +66,8 @@ Each guide links to its API details. Do not load every reference for an ordinary
 
 - Check the actual user, resource and revision inside the dependent operation.
   Carry returned bindings intact between keywords; do not silently refresh stale ones.
+- Bind consequential choices to an unambiguous intended item; never treat a search
+  query, first match or blanket declaration flag as the caller's selection.
 - Establish query-specific readiness and the actual option ID before selection.
   Poll observations, never mutations. Do not repair deliberate negative inputs.
 - Keep intended values, readback, dispatch, response and saved-state evidence
