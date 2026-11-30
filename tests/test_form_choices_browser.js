@@ -72,18 +72,21 @@ test('controlled wrapper listbox relationships',{skip:!process.env.CHROME_BIN,ti
       assert.equal(field.controlledElements.length,1);
       assert.equal((await choose(form,s)).actionDispatch,'dispatched');
     });
-    await t.test('expanded modal controller can own a visible portal outside its ARIA-hidden wrapper',async()=>{
-      const form=await reset();
-      await evaluate(`const query=document.querySelector('#query'),wrapper=document.createElement('div');
-        query.before(wrapper);wrapper.append(query);wrapper.setAttribute('aria-hidden','true');
-        query.setAttribute('aria-haspopup','listbox');`);
-      const snapshot=await form.inspect();
-      assert.equal(selection(snapshot).field.choiceUsable,true);
-      assert.equal((await choose(form,snapshot)).actionDispatch,'dispatched');
-      assert.deepEqual(await evaluate('window.picks'),[{value:'chosen',trusted:true}]);
-    });
+    for (const popupRole of [null, 'listbox']) {
+      await t.test(`expanded modal controller can own a visible portal with ${popupRole ? 'explicit' : 'implicit'} listbox semantics`, async () => {
+        const form = await reset();
+        await evaluate(`const query=document.querySelector('#query'),wrapper=document.createElement('div');
+          query.before(wrapper);wrapper.append(query);wrapper.setAttribute('aria-hidden','true');
+          ${popupRole ? "query.setAttribute('aria-haspopup','listbox');" : ''}`);
+        const snapshot = await form.inspect();
+        assert.equal(selection(snapshot).field.choiceUsable, true);
+        assert.equal((await choose(form, snapshot)).actionDispatch, 'dispatched');
+        assert.deepEqual(await evaluate('window.picks'), [{value:'chosen',trusted:true}]);
+      });
+    }
     for(const [name,mutation] of [
       ['closed background controller', `document.querySelector('#query').setAttribute('aria-expanded','false')`],
+      ['controller declaring a grid popup', `document.querySelector('#query').setAttribute('aria-haspopup','grid')`],
       ['explicitly hidden controller', `document.querySelector('#query').setAttribute('aria-hidden','true')`],
     ]) await t.test(name+' cannot use modal-controller visibility',async()=>{
       const form=await reset();

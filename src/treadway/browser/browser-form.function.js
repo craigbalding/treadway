@@ -76,7 +76,8 @@
   const controllerVisible = (field, lists) => {
     if (!visible(field) || field.getAttribute('aria-hidden') === 'true') return false;
     if (!field.closest('[aria-hidden="true"]')) return true;
-    if (field.getAttribute('aria-expanded') !== 'true' || field.getAttribute('aria-haspopup') !== 'listbox') return false;
+    const popupRole = field.getAttribute('aria-haspopup') ?? 'listbox';
+    if (field.getAttribute('aria-expanded') !== 'true' || popupRole !== 'listbox') return false;
     const targets = controlTargets(field, lists);
     return targets.length > 0 && targets.every(target => target.matchCount === 1 && !target.disabled) &&
       targets.flatMap(target => target.listboxRefs).length === 1;
