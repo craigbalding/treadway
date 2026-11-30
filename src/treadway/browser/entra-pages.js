@@ -19,7 +19,8 @@ function classifyStage(snap, { returnHost = null, appOrigin = null, afterPasswor
   const body = (s.body || '');
   const inputs = s.inputs || [];
   const hasPasswd = has(inputs, x => x.type === 'password' || x.name === 'passwd');
-  const hasLogin = has(inputs, x => x.name === 'loginfmt');
+  const hasLogin = has(inputs, x => x.name === 'loginfmt' ||
+    (x.name === 'username' && ['text', 'email'].includes(x.type)));
   const hasCode = has(inputs, x => x.type === 'text' || x.type === 'tel' || /numeric/.test(x.im || '') ||
                                    /otc|code/i.test(x.id || '') || /otc|code/i.test(x.name || ''));
   const B = re => re.test(body);

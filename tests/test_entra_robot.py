@@ -135,6 +135,26 @@ def test_verified_reuse_does_not_resolve_password_provider(tmp_path, monkeypatch
     assert result['reused'] is True
 
 
+def test_native_robot_forwards_explicit_observation_budget(tmp_path, monkeypatch):
+    library, _, _ = prepared(tmp_path, monkeypatch, [{'status': 'verified'}])
+    from pathlib import Path
+    import treadway.entra_robot as module
+    config_path = Path(library.configuration)
+    config = json.loads(config_path.read_text())
+    config['application']['observation_timeout_ms'] = 10000
+    config_path.write_text(json.dumps(config))
+    run = module.run_json_process
+    captured = []
+
+    def inspect_payload(*args, **kwargs):
+        captured.append(json.loads(kwargs['input_data'])['options']['observationTimeoutMs'])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'run_json_process', inspect_payload)
+    assert library.sign_in_with_entra('member')['status'] == 'verified'
+    assert captured == [10000]
+
+
 def test_private_credential_worker_resolves_only_on_explicit_invocation(tmp_path, monkeypatch):
     import subprocess
     import sys

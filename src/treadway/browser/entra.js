@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {runPrep, runFinish, EntraStop} = require('./entra-flow.js');
 const {classifyStage} = require('./entra-pages.js');
+const {isVisibleControl} = require('./entra-visible.js');
 const {inspectErrorIsDisconnect} = require('./entra-adapter-errors.js');
 const {AttemptEvidence} = require('./evidence.js');
 const {ActorBrowser} = require('./actors.js');
@@ -37,29 +38,29 @@ function totp(secret, time = Date.now()) {
 
 function inspectDocument() {
   if (!window.__treadwayEntraDocument) window.__treadwayEntraDocument = [...crypto.getRandomValues(new Uint32Array(4))].map(x => x.toString(16)).join('-');
-  const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
   return {
     documentId: window.__treadwayEntraDocument,
     origin: location.origin, host: location.host, path: location.pathname,
     ready: document.readyState,
-    inputs: [...document.querySelectorAll('input:not([type=hidden])')].filter(visible).map(e =>
+    inputs: [...document.querySelectorAll('input:not([type=hidden])')].filter(isVisibleControl).map(e =>
       ({type: e.type, name: e.name, id: e.id, im: e.getAttribute('inputmode')})),
-    links: [...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(visible).map(e =>
-      ({id: e.id, txt: (e.innerText || e.value || '').trim().slice(0, 150)})),
+    links: [...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(isVisibleControl).map(e =>
+      ({id: e.id, type: e.type || null, txt: (e.innerText || e.value || '').trim().slice(0, 150)})),
     // Private working state only; it never enters the public receipt.
     body: (document.body?.innerText || '').slice(0, 20000),
   };
 }
 
-const pagePrelude = `const has=(inputs,pred)=>(inputs||[]).some(pred);const classifyStage=${classifyStage.toString()};const inspect=${inspectDocument.toString()};`;
+const pagePrelude = `const has=(inputs,pred)=>(inputs||[]).some(pred);const isVisibleControl=${isVisibleControl.toString()};const classifyStage=${classifyStage.toString()};const inspect=${inspectDocument.toString()};`;
 
 function safeScreen(snap, config) {
   if (!snap) return null;
   return {stage: classifyStage(snap, config), origin: snap.origin || null,
     path: typeof snap.path === 'string' ? snap.path.split(/[?#]/)[0].slice(0, 200) : null,
     ready: snap.ready, inputTypes: [...new Set((snap.inputs || []).map(x => x.type))],
-    passwordFieldPresent: (snap.inputs || []).some(x => x.name === 'passwd'),
-    emailFieldPresent: (snap.inputs || []).some(x => x.name === 'loginfmt'),
+    passwordFieldPresent: (snap.inputs || []).some(x => x.type === 'password'),
+    emailFieldPresent: (snap.inputs || []).some(x => x.name === 'loginfmt' ||
+      (x.name === 'username' && ['text', 'email'].includes(x.type))),
     serviceErrorCodes: [...new Set((snap.body || '').match(/AADSTS\d+/g) || [])].slice(0, 5)};
 }
 
@@ -137,7 +138,8 @@ async function bounded(callback, milliseconds, code) {
 class EntraLogin {
   constructor(session, {appOrigin, signinUrl, idpOrigins = ['https://login.microsoftonline.com', 'https://mysignins.microsoft.com'],
     account, credentials, verifyPrincipal, principal, beforeSubmit, totpStore, codeProvider, prepMs = 90000,
-    transitionMs = 30000, postSubmitMs = 150000, evidenceRoot, screenshotMask = 'none', exportCookies = false, onDiagnostic} = {}) {
+    transitionMs = 30000, postSubmitMs = 150000, observationTimeoutMs = 3000,
+    evidenceRoot, screenshotMask = 'none', exportCookies = false, onDiagnostic} = {}) {
     if (!verifyPrincipal && principal) verifyPrincipal = createPrincipalVerifier(session, {...principal, origin: appOrigin});
     if (!session?.cdp || !httpsOrigin(appOrigin) || !Array.isArray(idpOrigins) || !idpOrigins.length || !idpOrigins.every(httpsOrigin) ||
         typeof credentials !== 'function' || account !== undefined && typeof account !== 'function'
@@ -145,6 +147,8 @@ class EntraLogin {
       throw new Error('explicit_entra_session_origins_credentials_verifier_and_submission_guard_required');
     if (signinUrl && ![appOrigin, ...idpOrigins].includes(new URL(signinUrl).origin)) throw new Error('signin_origin_differs');
     if (![prepMs, transitionMs, postSubmitMs].every(n => Number.isSafeInteger(n) && n > 0 && n <= 300000)) throw new Error('bounded_entra_deadlines_required');
+    if (!Number.isSafeInteger(observationTimeoutMs) || observationTimeoutMs <= 0 || observationTimeoutMs > 60000)
+      throw new Error('bounded_observation_timeout_required');
     if (principal?.timeoutMs !== undefined && (!Number.isSafeInteger(principal.timeoutMs) || principal.timeoutMs <= 0 || principal.timeoutMs > 60000))
       throw new Error('bounded_principal_probe_timeout_required');
     if (!['none', 'credentials'].includes(screenshotMask)) throw new Error('explicit_screenshot_mask_policy_required');
@@ -153,7 +157,7 @@ class EntraLogin {
       throw new Error('cookie_export_actor_generation_required');
     this.session = session;
     this.options = {appOrigin, signinUrl: signinUrl || appOrigin, idpOrigins: [...idpOrigins], account, credentials, verifyPrincipal,
-      beforeSubmit, totpStore, codeProvider, prepMs, transitionMs, postSubmitMs, evidenceRoot, screenshotMask,
+      beforeSubmit, totpStore, codeProvider, prepMs, transitionMs, postSubmitMs, observationTimeoutMs, evidenceRoot, screenshotMask,
       exportCookies, cookieBinding: principal && {actor: principal.actor, generation: principal.generation},
       principalTimeoutMs: principal?.timeoutMs === undefined ? 31000 : principal.timeoutMs + 1000, onDiagnostic};
     this.running = false;
@@ -185,6 +189,8 @@ class EntraLogin {
     const config = {...o, returnHost: new URL(o.appOrigin).host};
     const diagnostic = {phase, lastScreen: null, transitions, actions};
     const retainPrincipalObservation = result => {
+      diagnostic.principalVerification = ['valid', 'invalid', 'missing', 'mismatch', 'unknown', 'context_changed'].includes(result?.state)
+        ? result.state : 'unknown';
       const value = result?.observation;
       if (!value || typeof value !== 'object') return;
       diagnostic.principalObservation = {
@@ -222,7 +228,8 @@ class EntraLogin {
         throw new EntraStop('screenshot_mask_cleanup_incomplete');
       }
     };
-    const evaluate = async (expression, timeoutMs = 3000) => {
+    const evaluate = async (expression, timeoutMs = o.observationTimeoutMs) => {
+      timeoutMs = Math.max(1, Math.min(timeoutMs, overallDeadline - Date.now()));
       let r;
       try {r = await this.session.cdp.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, {timeoutMs});}
       catch (error) {
@@ -278,10 +285,12 @@ class EntraLogin {
         const b=${JSON.stringify(b)},s=inspect();
         if(Date.now()>=b.deadline)return {error:'transition_deadline'};
         if(s.documentId!==b.documentId||s.origin!==b.origin||s.ready!=='complete'||classifyStage(s,b.config)!==b.stage)return {error:'screen_changed'};
-        ${kind === 'fill' ? `return (${fillSource})(${JSON.stringify({origin: b.origin, selector, value})});` : ''}
+        ${kind === 'fill' ? `const fields=[...document.querySelectorAll(${JSON.stringify(selector)})];
+          if(fields.length!==1||!isVisibleControl(fields[0]))return {error:'credential_controls_ambiguous'};
+          return (${fillSource})(${JSON.stringify({origin: b.origin, selector, value})});` : ''}
         ${kind === 'readSeed' ? `const account=s.body.match(/Account name:\\s*([^\\n\\r]+)/i);if(!account)return {error:'enrollment_account_unobserved'};if(account[1].trim().toLowerCase()!==b.username.toLowerCase())return {error:'enrollment_account_differs'};const m=s.body.match(/Secret key:\\s*([A-Z2-7 ]{16,128})/i);return {secret:m?m[1].replace(/\\s+/g,''):null};` : ''}
         ${['click', 'tile', 'text'].includes(kind) ? `let es=${kind === 'click' ? `Array.from(document.querySelectorAll(${JSON.stringify(selector)}))` : kind === 'tile' ? `Array.from(document.querySelectorAll('[data-test-id]')).filter(e=>e.getAttribute('data-test-id')===${JSON.stringify(value)})` : `Array.from(document.querySelectorAll('button,a,[role=button],input[type=submit]')).filter(e=>new RegExp(${JSON.stringify(value?.source)},${JSON.stringify(value?.flags)}).test((e.innerText||e.value||'').trim()))`};
-          es=es.filter(e=>e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
+          es=es.filter(e=>isVisibleControl(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');
           if(es.length!==1)return {clicked:false,ambiguous:es.length>1};es[0].click();return {clicked:true};` : ''}
       })()`;
       const entry = {operation: kind, stage: b.stage, atMs: Date.now() - started, dispatch: 'unknown'};
@@ -373,18 +382,49 @@ class EntraLogin {
           throw new EntraStop('application_context_unestablished');
       }
       if (initial.origin === o.appOrigin && initial.ready === 'complete') {
-        const existing = await call(() => o.verifyPrincipal(), 'principal_observation_deadline', o.principalTimeoutMs);
+        let existing, probeError;
+        try {existing = await call(() => o.verifyPrincipal(), 'principal_observation_deadline', o.principalTimeoutMs);}
+        catch (error) {
+          if (!(error instanceof EntraStop) || error.code !== 'principal_observation_deadline') throw error;
+          probeError = error; existing = {state: 'unknown'};
+        }
         retainPrincipalObservation(existing);
         if (existing?.state === 'valid') {
           const after = await inspect();
           if (after.ready !== 'complete' || after.origin !== o.appOrigin) throw new EntraStop('application_context_changed');
           return await completeVerified({status: 'verified', reused: true, principal: existing.principal});
         }
-        if (existing?.state === 'context_changed') {
-          journal.record({kind: 'principal_context_changed', dispatched: false});
-          initial = await inspect();
-          if (initial.ready !== 'complete' || !o.idpOrigins.includes(initial.origin))
-            throw new EntraStop('application_context_changed');
+        if (['context_changed', 'unknown'].includes(existing?.state)) {
+          let after = await inspect();
+          const deadline = Math.min(overallDeadline, Date.now() + Math.min(o.transitionMs, o.prepMs));
+          // A configured sign-in entry may start its automatic IdP redirect
+          // after the app document is complete and its first probe returns200
+          // without a principal. Observe that hop without retrying the probe,
+          // treating unknown as invalid, navigating, or resolving credentials.
+          const awaitStartupRedirect = existing.state === 'unknown' &&
+            existing.observation?.status === 200 && existing.observation.complete === true &&
+            o.signinUrl !== o.appOrigin && after.origin === o.appOrigin;
+          while (Date.now() < deadline &&
+              ((awaitStartupRedirect && after.origin === o.appOrigin) ||
+               (o.idpOrigins.includes(after.origin) && after.ready !== 'complete'))) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            after = await inspect();
+          }
+          if (o.idpOrigins.includes(after.origin)) {
+            // A session probe can lose its execution context when the app's
+            // own sign-in redirect commits. Continue only after observing the
+            // configured IdP fully loaded; never equate an unknown probe with
+            // an expired session or retry the probe/credential submission.
+            if (Date.now() >= deadline || after.ready !== 'complete' || !o.idpOrigins.includes(after.origin))
+              throw new EntraStop('application_context_changed');
+            journal.record({kind: 'principal_context_changed', verification: existing.state,
+              credentialActions: 0, ...(probeError ? {probeError: probeError.code} : {})});
+            initial = after;
+          } else {
+            if (probeError) throw probeError;
+            if (existing.state === 'context_changed') throw new EntraStop('application_context_changed');
+            return await finishResult({status: 'principal_not_verified', verification: existing.state});
+          }
         } else if (!['invalid', 'missing'].includes(existing?.state))
           return await finishResult({status: 'principal_not_verified', verification: existing?.state || 'unknown'});
       }

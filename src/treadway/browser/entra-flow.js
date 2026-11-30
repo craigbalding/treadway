@@ -18,6 +18,7 @@
 // each wait observes the actual expected next condition, and a timeout STOPS the
 // action rather than letting the loop resubmit without observed progression.
 const { classifyStage, STOP_STAGES } = require('./entra-pages.js');
+const {isVisibleControl} = require('./entra-visible.js');
 const SUBMIT = '#idSIButton9';
 
 // Trusted-origin gate: credential/MFA actions run ONLY on an exact configured HTTPS IdP
@@ -31,6 +32,19 @@ function requireIdp(snap, ctx) {
 
 class EntraStop extends Error {
   constructor(code) { super(code); this.code = code; }
+}
+
+function credentialControls(snap, stage) {
+  const fields = (snap.inputs || []).filter(x => stage === 'email'
+    ? x.name === 'loginfmt' || (x.name === 'username' && ['text', 'email'].includes(x.type))
+    : x.type === 'password');
+  if (fields.length !== 1) throw new EntraStop('credential_controls_ambiguous');
+  const field = fields[0], classic = field.name === (stage === 'email' ? 'loginfmt' : 'passwd');
+  if (classic) return {field: stage === 'email' ? 'input[name=loginfmt]' : 'input[name=passwd]', submit: SUBMIT};
+  const submits = (snap.links || []).filter(x => x.type === 'submit');
+  if (submits.length !== 1 || !submits[0].id) throw new EntraStop('credential_controls_ambiguous');
+  return {field: stage === 'email' ? 'input[name=username]' : 'input[type=password]',
+    submit: '[id=' + JSON.stringify(submits[0].id) + ']'};
 }
 
 // Re-observe after every await. Browser adapters must also check this binding
@@ -68,7 +82,7 @@ const BODY = `((document.body&&document.body.innerText)||'')`;
 function nextStagePredicate(ctx, previous) {
   // Use the same classifier for progress: SSO may bypass password entirely.
   return `(()=>{const has=(inputs,pred)=>(inputs||[]).some(pred);const classify=${classifyStage.toString()};
-    const visible=e=>!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+    const visible=${isVisibleControl.toString()};
     const stage=classify({origin:location.origin,path:location.pathname,body:${BODY},
       inputs:[...document.querySelectorAll('input')].filter(visible).map(e=>({type:e.type,name:e.name,id:e.id,im:e.getAttribute('inputmode')})),
       links:[...document.querySelectorAll('button,a,[role=button],input[type=submit]')].filter(visible).map(e=>({id:e.id,txt:e.innerText||e.value||''}))},
@@ -103,15 +117,16 @@ async function runPrep(io, ctx) {
 
     if (stage === 'email') {
       if (completed.has(stage)) return { ...out, status: 'email_revisited' };
+      const controls = credentialControls(snap, stage);
       out.steps.push('email');
-      await ready(io, ['input[name=loginfmt]'], deadline);
+      await ready(io, [controls.field], deadline);
       await current(io, ctx, stage, deadline);
-      await io.fill('input[name=loginfmt]', ctx.email);
+      await io.fill(controls.field, ctx.email);
       let advanced = false;
       for (let k = 0; k < (ctx.lookupAttempts || 1) && !advanced; k++) {
-        await ready(io, [SUBMIT], deadline);
+        await ready(io, [controls.submit], deadline);
         await current(io, ctx, stage, deadline);
-        const c = await io.click(SUBMIT);
+        const c = await io.click(controls.submit);
         if (c === 'uncertain') return { ...out, status: 'email_submit_uncertain' };  // ack lost -> stop
         if (c === 'absent') return { ...out, status: 'email_next_absent' };
         completed.add(stage);
@@ -146,12 +161,13 @@ async function runPrep(io, ctx) {
 
     if (stage === 'password') {
       if (!requireIdp(snap, ctx)) return { ...out, status: 'untrusted_idp_origin', origin: snap && snap.origin };
-      await ready(io, ['input[name=passwd]'], deadline);
+      const controls = credentialControls(snap, stage);
+      await ready(io, [controls.field], deadline);
       await current(io, ctx, stage, deadline);
       if (io.password) ctx.password = await io.password();
       await current(io, ctx, stage, deadline);
-      await io.fill('input[name=passwd]', ctx.password);
-      await ready(io, [SUBMIT], deadline);
+      await io.fill(controls.field, ctx.password);
+      await ready(io, [controls.submit], deadline);
       await current(io, ctx, stage, deadline);
       out.steps.push('password_filled');
       return { ...out, status: 'ready_to_submit' };                        // STOP before submit
@@ -174,14 +190,15 @@ async function runFinish(io, ctx) {
   let snap = await io.inspect();
   const firstStage = classifyStage(snap, ctx);
   if (firstStage === 'password') {
+  const controls = credentialControls(snap, firstStage);
   await current(io, ctx, 'password', deadline);
   if (io.password) ctx.password = await io.password();
   await current(io, ctx, 'password', deadline);
-  await io.fill('input[name=passwd]', ctx.password);                       // recheck equality
-  await ready(io, [SUBMIT], deadline);
+  await io.fill(controls.field, ctx.password);                       // recheck equality
+  await ready(io, [controls.submit], deadline);
   await authorizeSubmission(io, 'password');
   await current(io, ctx, 'password', deadline);
-  const c = await io.click(SUBMIT);
+  const c = await io.click(controls.submit);
   if (c === 'uncertain') return { ...out, status: 'submit_uncertain' };    // ack lost -> stop, reservation kept
   if (c === 'absent') return { ...out, status: 'submit_not_present' };
   out.steps.push('password_submitted');

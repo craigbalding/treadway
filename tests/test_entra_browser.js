@@ -9,7 +9,7 @@ const {widgetFixture, browserRoot} = require('./browser-fixture.js');
 const {EntraLogin, createPrincipalVerifier, totp} = require(path.join(browserRoot, 'entra.js'));
 
 const APP = 'https://workboard.example.invalid', IDP = 'https://idp.example.invalid';
-function loginPage(enrollment) {
+function loginPage(enrollment, externalIdentity = false, retainedAutofill = false) {
   const stages = enrollment ? ['email', 'password', 'other', 'manual', 'seed', 'code', 'complete', 'kmsi'] : ['email', 'password', 'code', 'kmsi'];
   const pages = {
     email: '<h1>Sign in</h1><input name="loginfmt" type="email"><button id="idSIButton9">Next</button>',
@@ -21,10 +21,18 @@ function loginPage(enrollment) {
     complete: '<h1>You\'re all set</h1><button>Done</button>',
     kmsi: '<h1>Stay signed in?</h1><button id="idBtn_Back">No</button>',
   };
+  if (externalIdentity) {
+    pages.email = '<h1>Sign in</h1><input name="username" type="text"><button type="submit" id="usernamePrimaryButton">Next</button><button type="button" id="createAccount">Create account</button>';
+    pages.password = '<h1>Enter password</h1><input name="password" type="password"><button type="submit" id="passwordPrimaryButton">Sign in</button>';
+  }
   return `<!doctype html><body><script>
-    const stages=${JSON.stringify(stages)},pages=${JSON.stringify(pages)};let index=0;
+    const stages=${JSON.stringify(stages)},pages=${JSON.stringify(pages)},retainedAutofill=${retainedAutofill};let index=0;
     function draw(){
       const stage=stages[index];document.body.innerHTML=pages[stage];
+      if(retainedAutofill && ['email','password'].includes(stage)) {
+        const field=stage==='email'?'<input name="passwd" type="password" style="opacity:0">':'<div aria-hidden="true"><input name="loginfmt" type="text"></div>';
+        document.body.insertAdjacentHTML('beforeend',field);
+      }
       document.querySelector('button').onclick=async()=>{
         if(stage==='password'||stage==='code'){
           const value=document.querySelector('input').value;
@@ -38,7 +46,7 @@ function loginPage(enrollment) {
   </script></body>`;
 }
 
-async function syntheticRoutes(cdp, enrollment = true) {
+async function syntheticRoutes(cdp, enrollment = true, {externalIdentity = false, deferredSigninMs = 0, retainedAutofill = false} = {}) {
     const state = {enrollment, authenticated: false, submitted: [], transportErrors: []};
     const {submitted, transportErrors} = state;
     const paused = request => {
@@ -46,8 +54,8 @@ async function syntheticRoutes(cdp, enrollment = true) {
         const url = new URL(request.request.url);
         let body, status = 200, type = 'text/html', extraHeaders = [];
         if (url.origin === APP && url.pathname === '/principal') {
-          type = 'application/json'; status = state.authenticated ? 200 : 401;
-          body = state.authenticated ? JSON.stringify({user: {email: 'member@example.invalid'}, access_token: 'synthetic-private-token'}) : '{}';
+          type = 'application/json'; status = state.authenticated || deferredSigninMs ? 200 : 401;
+          body = state.authenticated ? JSON.stringify({user: {email: 'member@example.invalid'}, access_token: 'synthetic-private-token'}) : deferredSigninMs ? 'null' : '{}';
         } else if (url.origin === APP && url.pathname === '/home') {
           body = '<h1>Workboard</h1><p>No locked tasks</p>';
           if(state.authenticated) extraHeaders = [
@@ -55,7 +63,9 @@ async function syntheticRoutes(cdp, enrollment = true) {
             {name: 'Set-Cookie', value: 'session=synthetic-api-cookie; Path=/api; Secure; HttpOnly; SameSite=Strict'},
             {name: 'Set-Cookie', value: 'preference=synthetic-preference; Path=/; Secure'}];
         }
-        else if (url.origin === APP) body = state.authenticated ? '<h1>Workboard</h1><p>No locked tasks</p>' : `<script>location.href=${JSON.stringify(IDP + '/login')}</script>`;
+        else if (url.origin === APP) body = state.authenticated ? '<h1>Workboard</h1><p>No locked tasks</p>' : deferredSigninMs
+          ? `<p>Loading</p><script>const originalFetch=window.fetch;window.fetch=async(...args)=>{const response=await originalFetch.apply(window,args);if(new URL(args[0],location.href).pathname==='/principal')setTimeout(()=>{location.href=${JSON.stringify(IDP + '/login')}},${deferredSigninMs});return response;};</script>`
+          : `<script>location.href=${JSON.stringify(IDP + '/login')}</script>`;
         else if (url.origin === IDP && url.pathname === '/submitted') {
           const submission=JSON.parse(request.request.postData);submitted.push(submission.kind);
           const accepted=submission.kind==='password'?submission.value==='synthetic-browser-password':
@@ -66,7 +76,7 @@ async function syntheticRoutes(cdp, enrollment = true) {
         } else if (url.origin === IDP && state.sso) {
           state.authenticated = true;status=302;body='';
           extraHeaders=[{name:'Location',value:APP+'/home'}];
-        } else if (url.origin === IDP) body = loginPage(state.enrollment);
+        } else if (url.origin === IDP) body = loginPage(state.enrollment, externalIdentity, retainedAutofill);
         else {status = 404; body = 'unknown synthetic route';}
         await cdp.send('Fetch.fulfillRequest', {requestId: request.requestId, responseCode: status,
           responseHeaders: [{name: 'Content-Type', value: type},...extraHeaders], body: Buffer.from(body).toString('base64')});
@@ -76,6 +86,107 @@ async function syntheticRoutes(cdp, enrollment = true) {
     await cdp.send('Fetch.enable', {patterns: [{urlPattern: '*'}]});
     return state;
 }
+
+test('delayed automatic startup redirect uses classic workforce login and TOTP after an unknown null probe',
+  {skip: !process.env.CHROME_BIN, timeout: 60000}, async t => {
+    const fixture = await widgetFixture('react');
+    const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-delayed-workforce-'));
+    let complete = false;
+    t.after(async () => {
+      await fixture.close();
+      if (complete) fs.rmSync(evidenceRoot, {recursive: true, force: true});
+      else t.diagnostic('Retained synthetic failure evidence: ' + evidenceRoot);
+    });
+    const synthetic = await syntheticRoutes(fixture.session.cdp, false, {deferredSigninMs: 2000});
+    const verifier = createPrincipalVerifier(fixture.session, {origin: APP, actor: 'member',
+      generation: fixture.browserSession.generation, probe: '/principal', expected: {'user.email': 'member@example.invalid'}});
+    let initialState;
+    const result = await new EntraLogin(fixture.session, {appOrigin: APP, signinUrl: APP + '/sign-in',
+      idpOrigins: [IDP], evidenceRoot,
+      credentials: async () => ({username: 'member@example.invalid', password: 'synthetic-browser-password', totpSecret: 'JBSWY3DPEHPK3PXP'}),
+      beforeSubmit: async () => true,
+      verifyPrincipal: async () => {const r = await verifier(); initialState ??= r.state; return r;},
+    }).run();
+    assert.equal(initialState, 'unknown');
+    assert.equal(result.status, 'verified', JSON.stringify(result));
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    assert.deepEqual(synthetic.transportErrors, []);
+    complete = true;
+  });
+
+test('retained invisible autofill fields do not stall workforce email/password transitions',
+  {skip: !process.env.CHROME_BIN, timeout: 45000}, async t => {
+    const fixture = await widgetFixture('react');
+    const evidenceRoot = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'treadway-retained-autofill-'));
+    let complete = false;
+    t.after(async () => {
+      await fixture.close();
+      if (complete) fs.rmSync(evidenceRoot, {recursive: true, force: true});
+      else t.diagnostic('Retained synthetic failure evidence: ' + evidenceRoot);
+    });
+    const synthetic = await syntheticRoutes(fixture.session.cdp, false, {retainedAutofill: true});
+    const verifier = createPrincipalVerifier(fixture.session, {origin: APP, actor: 'member',
+      generation: fixture.browserSession.generation, probe: '/principal', expected: {'user.email': 'member@example.invalid'}});
+    const result = await new EntraLogin(fixture.session, {appOrigin: APP, signinUrl: APP + '/sign-in',
+      idpOrigins: [IDP], evidenceRoot, transitionMs: 1500,
+      credentials: async () => ({username: 'member@example.invalid', password: 'synthetic-browser-password', totpSecret: 'JBSWY3DPEHPK3PXP'}),
+      beforeSubmit: async () => true, verifyPrincipal: verifier}).run();
+    assert.equal(result.status, 'verified', JSON.stringify(result));
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    assert.deepEqual(synthetic.transportErrors, []);
+    complete = true;
+  });
+
+test('trusted startup redirect continues through external-identity controls in a sandboxed browser',
+  {skip: !process.env.CHROME_BIN, timeout: 45000}, async t => {
+    const fixture = await widgetFixture('react');
+    const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-external-identity-'));
+    let complete = false;
+    t.after(async () => {
+      await fixture.close();
+      if (complete) fs.rmSync(evidenceRoot, {recursive: true, force: true});
+      else t.diagnostic('Retained synthetic failure evidence: ' + evidenceRoot);
+    });
+    const synthetic = await syntheticRoutes(fixture.session.cdp, false, {externalIdentity: true});
+    await fixture.session.navigate(APP + '/home');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !await fixture.session.eval('document.readyState === "complete"'))
+      await new Promise(resolve => setTimeout(resolve, 50));
+    const verifier = createPrincipalVerifier(fixture.session, {origin: APP, actor: 'member',
+      generation: fixture.browserSession.generation, probe: '/principal', expected: {'user.email': 'member@example.invalid'}});
+    let probes = 0;
+    const result = await new EntraLogin(fixture.session, {appOrigin: APP, idpOrigins: [IDP], evidenceRoot,
+      credentials: async () => ({username: 'member@example.invalid', password: 'synthetic-browser-password', totpSecret: 'JBSWY3DPEHPK3PXP'}),
+      beforeSubmit: async () => true,
+      verifyPrincipal: async () => {
+        if (++probes === 1) {
+          await fixture.session.navigate(IDP + '/login');
+          const {EntraStop} = require(path.join(browserRoot, 'entra-flow.js'));
+          throw new EntraStop('principal_observation_deadline');
+        }
+        return verifier();
+      }}).run();
+    assert.equal(result.status, 'verified', JSON.stringify(result));
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    assert.equal(probes, 2); assert.deepEqual(synthetic.transportErrors, []);
+    // A second field can appear while a lazy provider resolves, without
+    // changing the document or classified stage. Refuse before entering it.
+    await fixture.session.navigate(IDP + '/login');
+    await fixture.session.eval('document.body.innerHTML=' + JSON.stringify(
+      '<h1>Enter password</h1><input name="password" type="password"><button type="submit" id="passwordPrimaryButton">Sign in</button>'));
+    const ambiguous = await new EntraLogin(fixture.session, {appOrigin: APP, idpOrigins: [IDP], evidenceRoot,
+      account: async () => ({username: 'member@example.invalid'}),
+      credentials: async () => {
+        await fixture.session.eval('document.querySelector("input").insertAdjacentHTML("afterend",\'<input name="decoy" type="password">\')');
+        return {username: 'member@example.invalid', password: 'synthetic-browser-password'};
+      },
+      verifyPrincipal: verifier, beforeSubmit: async () => true}).run();
+    assert.equal(ambiguous.status, 'credential_controls_ambiguous', JSON.stringify(ambiguous));
+    assert.equal(await fixture.session.eval('[...document.querySelectorAll("input")].every(x => x.value === "")'), true);
+    assert.equal(ambiguous.diagnostic.actions.at(-1).dispatch, 'refused');
+    assert.deepEqual(synthetic.submitted, ['password', 'totp']);
+    complete = true;
+  });
 
 test('real sandboxed browser uses the same Entra flow for login, enrollment and existing-session reuse',
   {skip: !process.env.CHROME_BIN, timeout: 60000}, async t => {

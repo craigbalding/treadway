@@ -104,6 +104,7 @@ class EntraLibrary:
                        'totpRoot': str(root / 'totp' / binding),
                        'options': {'appOrigin': options['origin'], 'signinUrl': options.get('signin_url', options['origin']),
                                    'idpOrigins': options.get('idp_origins', ['https://login.microsoftonline.com', 'https://mysignins.microsoft.com']),
+                                   'observationTimeoutMs': options.get('observation_timeout_ms', 3000),
                                    'principal': {'actor': identity, 'generation': session.generation,
                                                  'probe': options['principal_probe'], 'expected': dict(actor.expected),
                                                  'timeoutMs': options.get('principal_timeout_ms', 30000)},
