@@ -33,6 +33,20 @@ test('constructing the shared browser interface never sends a command',()=>{
   const ui=new BrowserInteractions({cdp},{origin:'http://synthetic.invalid'});
   ui.dispose();
 });
+test('unexpected form evaluation retains private exception details without logging them',async()=>{
+  const cdp=new EventEmitter();
+  const details={text:'Uncaught',exception:{description:'TypeError: synthetic private value'},stackTrace:{callFrames:[]}};
+  cdp.send=async()=>({exceptionDetails:details});
+  const form=new FormAssessor({cdp});
+  try{
+    await assert.rejects(form.inspect(),error=>{
+      assert.equal(error.message,'form_runtime_failed: Uncaught');
+      assert.equal(error.exceptionDetails,details);
+      assert.equal(JSON.stringify(error).includes('synthetic private value'),false);
+      return true;
+    });
+  }finally{form.dispose();}
+});
 test('hover sends movement only, after a durable intent',async()=>{
   const calls=[];
   const cdp=new EventEmitter();cdp.send=async(method,args)=>calls.push({method,args});
