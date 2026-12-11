@@ -37,11 +37,14 @@
       (runtime.contentVersion ? ' (' + runtime.contentVersion + ')' : '');
     $('runtime-readiness').dataset.state = runtime.ready === false ? 'error' : 'ready';
     const journey = status.journey;
-    $('renew-context').hidden = !journey?.safeyolo?.enabled || !journey.contextRenewalError;
-    $('renew-context').disabled = renewing || !journey || journey.contextStatus !== 'active';
-    const error = journey?.contextRenewalError;
+    const preparation = status.preparation;
+    $('renew-context').hidden = journey ? !journey.safeyolo?.enabled || !journey.contextRenewalError : !preparation?.error;
+    $('renew-context').textContent = journey ? 'Renew context' : 'Renew browsing context';
+    $('renew-context').disabled = renewing || Boolean(journey && journey.contextStatus !== 'active');
+    $('end-browsing').hidden = Boolean(journey) || !preparation?.safeyolo?.enabled;
+    const error = journey?.contextRenewalError || (!journey && preparation?.error);
     if (error && error !== lastRenewalError) say('Context renewal ' +
-      (journey.contextRenewalStatus === 'unconfirmed' ? 'is unconfirmed' : 'failed') + ': ' + error, 'warning');
+      ((journey?.contextRenewalStatus || preparation?.status) === 'unconfirmed' ? 'is unconfirmed' : 'failed') + ': ' + error, 'warning');
     lastRenewalError = error || '';
   }
   async function renderInferenceReadiness() {
@@ -379,7 +382,8 @@
         (Number.isFinite(started) ? ' Started ' + new Date(started).toLocaleString() + '.' : '');
       line.className = 'status recording';
     } else {
-      line.textContent = status.finished ? 'Journey stopped; ' + status.pendingRequests + ' pending request(s); save the latest snapshot or finish incomplete.' : 'No journey running';
+      line.textContent = status.finished ? 'Journey stopped; ' + status.pendingRequests + ' pending request(s); save the latest snapshot or finish incomplete.' :
+        status.preparation?.status === 'active' ? 'Preparing · browsing context active; no journey recording' : 'No journey running';
       line.className = 'status idle';
     }
     $('start').disabled = running || Boolean(status.finished) || !personas.length;
@@ -407,8 +411,8 @@
     renewing = true;
     renderRuntime();
     try {
-      await ask({ kind: 'renew-context' });
-      say('Context renewed for this journey. Continue when ready.');
+      await ask({ kind: status.journey ? 'renew-context' : 'prepare-browsing', retry: true });
+      say(status.journey ? 'Context renewed for this journey. Continue when ready.' : 'Browsing context renewed. Continue when ready.');
     } finally {
       renewing = false;
     }
@@ -426,7 +430,7 @@
   async function stop() {
     await cancelFill(false);
     const { finished, clearError, clearSkipped } = await ask({ kind: 'stop' });
-    if (clearError) say('Journey stopped, but SafeYOLO did not clear the context: ' + clearError, 'warning');
+    if (clearError) say('Journey stopped, but restoring the browsing context was not confirmed: ' + clearError, 'warning');
     if (clearSkipped) say('Journey stopped; a different declared context was left intact.', 'warning');
     await saveJourneyFile(finished);
   }
@@ -634,6 +638,10 @@
   $('start').addEventListener('click', guarded(start));
   $('stop').addEventListener('click', guarded(stop));
   $('renew-context').addEventListener('click', guarded(renewContext));
+  $('end-browsing').addEventListener('click', guarded(async () => {
+    await ask({ kind: 'end-preparation' });
+    say('Browsing context ended. Open the recorder again to prepare another session.');
+  }));
   $('fill').addEventListener('click', guarded(fill));
   $('cancel-fill').addEventListener('click', guarded(() => cancelFill()));
   $('suggest-journey').addEventListener('click', guarded(suggestJourneyName));
@@ -668,6 +676,8 @@
     }
     personaManagerUI = globalThis.TreadwayPersonaUI.mount({ container: $('persona-manager-content'), getPersonas: () => personas,
       refreshPersonas: loadPersonas, persist: persistPersonas, ask, say });
+    await refresh();
+    await ask({ kind: 'prepare-browsing' }).catch(error => say(error.message, 'warning'));
     await refresh();
     setInterval(() => refresh().then(saveUpdatedSnapshot).catch(() => undefined), 5000);
     setInterval(renderRuntime, 1000);

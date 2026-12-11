@@ -288,17 +288,20 @@ test('records ' + mode + ' React controls, exact flows, frames and secret policy
     assert.equal(await panel.evaluate(async () => JSON.parse((await chrome.storage.local.get('personaText')).personaText).personas[0].label), 'Pasted fixture persona');
   }
   const ask = (message) => panel.evaluate((value) => chrome.runtime.sendMessage(value), message);
+  await waitFor(async () => (await ask({ kind: 'status' })).preparation?.status === 'active', 'preparation context ready before recording');
+  assert.equal(Object.fromEntries(proxy.state.declared.split(';').map(part => part.split('='))).test, 'preparing');
 
   const persona = (await panel.evaluate((text) => TreadwayPersonas.parsePersonas(text), fixturePersonaText))[0];
   const otherPersona = fixturePersonas.personas.find(candidate => candidate.id !== persona.id);
   assert.ok(otherPersona, 'fixture supplies a distinct identity for the fill-binding check');
   persona.secrets.one_time_code = 'FIXTURE_CODE';
+  const callsBeforeStart = proxy.state.calls.length;
   const started = await ask({ kind: 'start', persona, journeyName: 'Submit expense claim' });
   assert.equal(started.error, undefined, started.error);
   assert.match(started.context, /^run=submit-expense-claim-\d{8}T\d{6}Z-[a-f0-9]{8};agent=browser-agent;role=submitter;test=submit-expense-claim;persona=casey-submitter$/);
   assert.equal(proxy.state.declared, started.context);
-  assert.deepEqual(proxy.state.calls.map((call) => call.method), ['GET', 'POST']);
-  assert.equal(proxy.state.calls[1].body.ttl, 1200);
+  assert.deepEqual(proxy.state.calls.slice(callsBeforeStart).map((call) => call.method), ['GET', 'POST']);
+  assert.equal(proxy.state.calls.at(-1).body.ttl, 1200);
 
   assert.equal(await panel.locator('#context-clock').count(), 0, 'automatic renewal needs no countdown');
   await worker.evaluate(async () => {
@@ -516,10 +519,10 @@ test('records ' + mode + ' React controls, exact flows, frames and secret policy
   assert.ok(finished.revision > pendingSnapshot.revision, 'the saved file includes late outcomes: ' +
     JSON.stringify({ pendingRevision: pendingSnapshot.revision, finalRevision: finished.revision,
       complete: finished.networkCapture.complete, late: finished.events.filter((event) => event.url?.endsWith('/api/delayed')).map((event) => event.type) }));
-  assert.equal(proxy.state.declared, null, 'stop clears the declared context');
-  assert.equal(proxy.state.calls.at(-1).method, 'DELETE');
+  assert.equal(Object.fromEntries(proxy.state.declared.split(';').map(part => part.split('='))).test, 'preparing', 'stop restores browsing attribution');
+  assert.equal(proxy.state.calls.at(-1).method, 'POST');
   const types = finished.events.map((event) => event.type);
-  for (const type of ['context_declared', 'page', 'fill', 'marker', 'field', 'click', 'submit', 'context_renewed', 'context_cleared']) {
+  for (const type of ['context_declared', 'page', 'fill', 'marker', 'field', 'click', 'submit', 'context_renewed', 'context_restored']) {
     assert.ok(types.includes(type), 'event log has ' + type + ': ' + types.join(','));
   }
   const human = finished.events.filter((event) => event.type === 'field');
@@ -556,6 +559,11 @@ test('records ' + mode + ' React controls, exact flows, frames and secret policy
   assert.deepEqual(panelErrors, []);
   await waitFor(async () => !(await ask({ kind: 'status' })).finished, 'latest save acknowledged');
   assert.equal((await ask({ kind: 'status' })).finished, null);
+  const outsideRecording = await context.newPage();
+  const outsideResponse = await outsideRecording.goto('http://identity.example.test/context-check');
+  assert.equal(outsideResponse.status(), 200, 'normal browsing after Stop passes the context gate');
+  assert.equal((await readFile()).revision, finished.revision, 'later browsing is not appended to the saved recording');
+  await outsideRecording.close();
   if (mode === 'remount') {
     assert.equal(await panel.evaluate(() => window.pickerCalls), 0);
     assert.equal(fs.readdirSync(path.join(downloadRoot, 'Treadway', 'journeys')).length, 1,

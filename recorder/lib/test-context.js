@@ -43,6 +43,13 @@
     };
   }
 
+  function buildPreparationContext(agent) {
+    if (typeof agent !== 'string' || !SAFE_TOKEN.test(agent)) throw new Error('SafeYOLO identity was not confirmed');
+    const fields = { run: 'preparing-' + timestamp(new Date()) + '-' + root.crypto.randomUUID().slice(0, 8),
+      agent, test: 'preparing', intent: 'journey-preparation' };
+    return { fields, header: Object.entries(fields).map(([key, value]) => key + '=' + value).join(';') };
+  }
+
   async function callSafeyolo(fetchFunction, apiKey, method, body) {
     const controller = new AbortController();
     const options = { method, signal: controller.signal, headers: { Authorization: 'Bearer ' + apiKey } };
@@ -112,7 +119,7 @@
     return key !== null && key === contextKey(right);
   }
 
-  const api = { SAFEYOLO_CONTEXT_URL, slug, buildContext, readContext, declareContext, clearContext, sameContext };
+  const api = { SAFEYOLO_CONTEXT_URL, slug, buildContext, buildPreparationContext, readContext, declareContext, clearContext, sameContext };
   root.TreadwayTestContext = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

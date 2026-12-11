@@ -117,3 +117,114 @@ test('a stalled native response or manual response body has a bounded failure wi
     assert.ok(nominal.includes(20000));
   }
 });
+
+test('preparation supports browsing before, between and after independent recordings', async () => {
+  const h = createHarness();
+  const preparation = await h.command({ kind: 'prepare-browsing' });
+  assert.equal(preparation.status, 'active');
+  assert.equal(preparation.contextFields.test, 'preparing');
+  assert.equal(preparation.contextFields.role, undefined);
+  assert.equal(h.session.journey, undefined);
+  assert.ok(h.scheduled.has('treadway-preparation-renew'));
+  const first = await h.start();
+  assert.notEqual(h.external.context, preparation.context);
+  assert.equal(h.scheduled.has('treadway-preparation-renew'), false);
+  const stopped = await h.command({ kind: 'stop' });
+  assert.equal(h.external.context, preparation.context);
+  assert.ok(stopped.finished.events.some(e => e.type === 'context_restored'));
+  const revision = stopped.finished.revision;
+  await h.emit('webRequest', 'onBeforeRequest', { requestId: 'after-stop', tabId: 7, frameId: 0, url: 'https://app.example.test/home', method: 'GET', timeStamp: 10 });
+  assert.equal(h.session.finished.revision, revision, 'preparation traffic never extends a stopped capture');
+  assert.equal(Object.keys(h.session.requests).length, 0);
+  await h.command({ kind: 'saved', run: first.contextFields.run, revision });
+  const second = await h.start('Second example');
+  assert.equal(second.error, undefined);
+  assert.notEqual(second.contextFields.run, first.contextFields.run);
+});
+
+test('preparation renewal respects a different owner and stops retrying', async () => {
+  const h = createHarness();
+  await h.command({ kind: 'prepare-browsing' });
+  const before = h.calls.filter(c => c.method === 'POST').length;
+  await h.alarm('treadway-preparation-renew');
+  assert.equal(h.calls.filter(c => c.method === 'POST').length, before + 1);
+  h.external.context = 'run=another-owner;agent=fixture-agent';
+  await h.alarm('treadway-preparation-renew');
+  assert.equal(h.external.context, 'run=another-owner;agent=fixture-agent');
+  assert.equal(h.calls.filter(c => c.method === 'POST').length, before + 1);
+  assert.equal(h.session.preparation.status, 'failed');
+  assert.equal(h.scheduled.has('treadway-preparation-renew'), false);
+  assert.match((await h.start()).error, /Another declared context/);
+});
+
+test('opening a panel cannot replace an active recording or another owner', async () => {
+  const h = createHarness();
+  h.external.context = 'run=foreign;agent=fixture-agent';
+  assert.match((await h.command({ kind: 'prepare-browsing' })).error, /left intact/);
+  assert.equal(h.calls.filter(c => c.method === 'POST').length, 0);
+  const active = createHarness();
+  const started = await active.start();
+  const before = active.calls.length;
+  await active.command({ kind: 'prepare-browsing' });
+  assert.equal(active.calls.length, before);
+  assert.equal(active.external.context, started.context);
+});
+
+test('preparation ownership survives reload, while lease failures do not auto-retry', async () => {
+  let fail = false;
+  const first = createHarness({ fetchHook: async (_url, request) => { if (fail && request.method === 'POST') throw new Error('lost reply'); } });
+  const prepared = await first.command({ kind: 'prepare-browsing' });
+  const reloaded = createHarness({ local: first.local });
+  reloaded.external.context = prepared.context;
+  await reloaded.idle();
+  assert.equal(reloaded.calls.length, 0, 'reload alone does not declare a new browsing session');
+  assert.equal((await reloaded.command({ kind: 'prepare-browsing' })).context, prepared.context);
+  fail = true;
+  await first.alarm('treadway-preparation-renew');
+  assert.equal(first.session.preparation.status, 'unconfirmed');
+  assert.equal(first.scheduled.has('treadway-preparation-renew'), false);
+  const recovered = createHarness({ local: first.local, session: first.session });
+  await recovered.idle();
+  assert.equal(recovered.scheduled.size, 0);
+  assert.equal(recovered.calls.length, 0);
+  assert.match((await recovered.command({ kind: 'prepare-browsing' })).error, /explicit renewal/);
+  recovered.external.context = prepared.context;
+  assert.equal((await recovered.command({ kind: 'prepare-browsing', retry: true })).status, 'active');
+});
+
+test('end browsing cancels renewal and leaves foreign declarations intact', async () => {
+  for (const foreign of [false, true]) {
+    const h = createHarness();
+    await h.command({ kind: 'prepare-browsing' });
+    if (foreign) h.external.context = 'run=foreign;agent=fixture-agent';
+    assert.equal((await h.command({ kind: 'end-preparation' })).ended, true);
+    assert.equal(h.external.context, foreign ? 'run=foreign;agent=fixture-agent' : null);
+    assert.equal(h.scheduled.has('treadway-preparation-renew'), false);
+    const before = h.calls.length;
+    await h.alarm('treadway-preparation-renew');
+    assert.equal(h.calls.length, before);
+  }
+});
+
+test('standalone preparation makes no declaration and no renewal alarm', async () => {
+  const h = createHarness({ settings: { safeyoloMode: 'off' } });
+  assert.equal(await h.command({ kind: 'prepare-browsing' }), null);
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.scheduled.size, 0);
+});
+
+test('an uncertain End keeps recovery visible and does not re-arm renewal', async () => {
+  let fail = true;
+  const h = createHarness({ fetchHook: async (_url, request) => { if (fail && request.method === 'DELETE') throw new Error('lost clear reply'); } });
+  await h.command({ kind: 'prepare-browsing' });
+  assert.ok((await h.command({ kind: 'end-preparation' })).error);
+  assert.equal(h.session.preparation.status, 'unconfirmed');
+  assert.equal(h.session.preparation.safeyolo.enabled, true);
+  assert.equal(h.scheduled.has('treadway-preparation-renew'), false);
+  const recovered = createHarness({ local: h.local, session: h.session });
+  await recovered.idle();
+  assert.equal(recovered.scheduled.size, 0);
+  fail = false;
+  assert.equal((await h.command({ kind: 'end-preparation' })).ended, true);
+  assert.equal(h.external.context, null);
+});

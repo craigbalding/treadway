@@ -172,10 +172,13 @@ test('a late blocked response after Stop cannot redeclare the stopped context', 
   const h = createHarness(); await h.start();
   await h.emit('webRequest', 'onBeforeRequest', base);
   await h.command({ kind: 'stop' });
+  const preparation = h.external.context;
+  const postCount = h.calls.filter(call => call.method === 'POST').length;
   await h.emit('webRequest', 'onHeadersReceived', { ...base, statusCode: 428,
     responseHeaders: [{ name: 'X-Blocked-By', value: 'test-context' }] });
-  assert.equal(h.external.context, null);
-  assert.equal(h.calls.filter((call) => call.method === 'POST').length, 1);
+  assert.equal(h.external.context, preparation);
+  assert.match(preparation, /test=preparing/);
+  assert.equal(h.calls.filter((call) => call.method === 'POST').length, postCount);
 });
 
 test('discovered sign-in origins are captured and can renew without a host list or request retry', async () => {
