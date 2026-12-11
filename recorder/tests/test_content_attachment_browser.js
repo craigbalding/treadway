@@ -84,6 +84,39 @@ test('full content reinjection preserves one attachment, filler ownership and hu
   assert.equal(fills[0].documentId, changes[0].documentId);
 });
 
+test('slow status replies update recording state while newer polls are pending', { skip: !playwright, timeout: 45000 }, async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'recorder-slow-status-'));
+  let context;
+  t.after(async () => { await context?.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  context = await playwright.chromium.launchPersistentContext(path.join(directory, 'profile'), {
+    headless: true, channel: 'chromium', chromiumSandbox: true,
+    ...(process.env.RECORDER_CHROMIUM_BIN ? { executablePath: process.env.RECORDER_CHROMIUM_BIN } : {}),
+    args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
+  });
+  const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+  await worker.evaluate(() => chrome.storage.local.set({ captureStorage: 'downloads',
+    settings: { safeyoloMode: 'off', recordSecrets: false },
+    personaText: JSON.stringify({ personas: [{ id: 'riley', role: 'participant', facts: { given_name: 'Riley' } }] }),
+  }));
+  const panel = await context.newPage();
+  await panel.goto('chrome-extension://' + new URL(worker.url()).host + '/sidepanel.html');
+  await until(() => panel.locator('#start').isEnabled(), 'idle action ready');
+  await panel.locator('#journey-name').fill('Synthetic slow status');
+  await panel.evaluate(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = async message => {
+      const reply = await send(message);
+      if (message.kind === 'status') await new Promise(resolve => setTimeout(resolve, 6000));
+      return reply;
+    };
+  });
+  await panel.locator('#start').click();
+  await until(async () => (await panel.locator('#status').textContent()).includes('Recording "Synthetic slow status"'), 'slow reads must update despite the next poll', 14000);
+  await until(() => panel.locator('#stop').isEnabled(), 'Start reply reconciled', 10000);
+  assert.equal(await panel.locator('#start').isVisible(), false);
+  assert.equal(await worker.evaluate(async () => Boolean((await chrome.storage.session.get('journey')).journey)), true);
+});
+
 test('one visible recording action survives refresh and stays locked until a transition resolves', { skip: !playwright, timeout: 45000 }, async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'recorder-controls-'));
   let context;

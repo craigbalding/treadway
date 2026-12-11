@@ -334,12 +334,12 @@
         clearTimeout(timer);
         timer = setTimeout(finish, quiet);
       });
-      const deadline = setTimeout(finish, limit);
-      function finish() {
+      const deadline = setTimeout(() => finish(false), limit);
+      function finish(settled = true) {
         clearTimeout(timer);
         clearTimeout(deadline);
         observer.disconnect();
-        resolve();
+        resolve({ settled, quietMs: quiet });
       }
       observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
       timer = setTimeout(finish, quiet);

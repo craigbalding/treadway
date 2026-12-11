@@ -83,3 +83,5 @@ legend { padding: 0 4px; font-weight: 600; }
 #runtime-readiness[data-state="error"], #inference-readiness[data-state="error"] { color: var(--warning); }
 #runtime-readiness[data-state="ready"], #inference-readiness[data-state="ready"] { color: var(--ok); }
 #naming-status[data-state="error"] { color: var(--error); }
+#page-activity[data-state="quiet"] { color: var(--ok); }
+#page-activity[data-state="busy"] { color: var(--warning); }

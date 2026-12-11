@@ -22,11 +22,16 @@
   let journeyNameRevision = 0;
   let naming = false;
   let recordingAction = null, recordingStateKnown = false;
-  let refreshRevision = 0;
+  let refreshRevision = 0, appliedRefreshRevision = 0;
+  let activityReadPending = false, activityCheckedAt = 0;
   const historyLinks = new Map();
   let historyScope = null;
 
   function renderRuntime() {
+    if (activityCheckedAt && Date.now() - activityCheckedAt > 4000) {
+      $('page-activity').textContent = 'Page activity unavailable · checking…';
+      $('page-activity').dataset.state = 'unknown';
+    }
     const stream = status.liveStream, live = $('live-output-status');
     if (stream?.state === 'error') live.textContent = 'Live journal output error: ' + stream.error;
     else if (!stream) live.textContent = 'Live journal output not connected';
@@ -48,6 +53,31 @@
     if (error && error !== lastRenewalError) say('Context renewal ' +
       ((journey?.contextRenewalStatus || preparation?.status) === 'unconfirmed' ? 'is unconfirmed' : 'failed') + ': ' + error, 'warning');
     lastRenewalError = error || '';
+  }
+  async function refreshPageActivity() {
+    if (activityReadPending) {
+      if (activityCheckedAt && Date.now() - activityCheckedAt > 4000) {
+        $('page-activity').textContent = 'Page activity unavailable · checking…';
+        $('page-activity').dataset.state = 'unknown';
+      }
+      return;
+    }
+    activityReadPending = true;
+    try {
+      const value = await ask({ kind: 'page-activity' });
+      const line = $('page-activity'), count = value.network?.pending || 0;
+      line.textContent = value.phase === 'quiet' ? 'Page quiet · no requests for 0.5s' :
+        value.phase === 'partial' ? 'Quiet so far · earlier traffic unknown' :
+        value.phase === 'loading' ? 'Page loading…' : value.phase === 'busy' ?
+          'Page working · ' + (count ? count + ' request' + (count === 1 ? '' : 's') + ' in flight' : value.domSettled ? 'waiting for network quiet' : 'DOM changing') :
+          value.reason === 'select_application_tab' ? 'Select the application tab to watch page activity' : 'Page activity unavailable';
+      line.dataset.state = value.phase === 'quiet' ? 'quiet' : ['busy', 'loading'].includes(value.phase) ? 'busy' : 'unknown';
+      line.title = 'Observed HTTP activity in this tab (500ms quiet) and the main document DOM (150ms settled). Not confirmation of application success or future inactivity. WebSocket messages are not observed; open streaming HTTP requests may remain busy. Earlier requests are unknown if observation began after navigation.';
+      activityCheckedAt = Date.now();
+    } catch (_) {
+      $('page-activity').textContent = 'Page activity unavailable';
+      $('page-activity').dataset.state = 'unknown';
+    } finally { activityReadPending = false; }
   }
   async function renderInferenceReadiness() {
     const readiness = await ask({ kind: 'inference-settings-check' });
@@ -418,7 +448,8 @@
     let latest;
     try { latest = await ask({ kind: 'status' }); }
     catch (error) {
-      if (revision === refreshRevision) {
+      if (revision >= appliedRefreshRevision) {
+        appliedRefreshRevision = revision;
         recordingStateKnown = false;
         $('status').textContent = 'Recording state unavailable · recording controls disabled.';
         $('status').className = 'status idle';
@@ -426,7 +457,11 @@
       }
       throw error;
     }
-    if (revision !== refreshRevision) return;
+    // A newer pending request is not a newer observation. Accept this result
+    // unless a later response has already been applied; otherwise polling can
+    // starve the UI whenever a status read takes longer than the poll interval.
+    if (revision < appliedRefreshRevision) return;
+    appliedRefreshRevision = revision;
     status = latest;
     recordingStateKnown = true;
     const running = Boolean(status.journey);
@@ -737,6 +772,9 @@
     await ask({ kind: 'discard' });
     say('Discarded the stopped journey');
   }));
+
+  refreshPageActivity();
+  setInterval(refreshPageActivity, 1000);
 
   (async () => {
     folder = await storedHandle();

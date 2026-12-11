@@ -1,6 +1,7 @@
 // Owns the recording journal and passive request/flow-store references.
 importScripts('lib/fields.js', 'lib/personas.js', 'lib/persona-manager.js', 'lib/persona-work.js', 'lib/jev.js', 'lib/test-context.js', 'lib/safeyolo.js', 'lib/network.js', 'lib/credentials.js', 'lib/assistance.js', 'lib/journal-stream.js');
 importScripts('lib/schema-validator.js', 'lib/inference.js');
+importScripts('lib/network-activity.js');
 const Context = globalThis.TreadwayTestContext;
 const Jev = globalThis.TreadwayJev;
 const Fields = globalThis.TreadwayFields;
@@ -20,6 +21,36 @@ let fillInProgress = null;
 let completionInProgress = null;
 let personaEditLease = null;
 let personaWorkQueue = Promise.resolve();
+// Passive tab activity stays independent of recording and its journal queue.
+// After worker suspension an existing document has partial observation coverage.
+const tabActivities = new Map();
+function activityForTab(tabId) {
+  if (!tabActivities.has(tabId)) tabActivities.set(tabId, {
+    network: TreadwayNetworkActivity.createNetworkActivity(), generation: 0, navigationObserved: false });
+  return tabActivities.get(tabId);
+}
+chrome.tabs.onRemoved?.addListener(tabId => tabActivities.delete(tabId));
+async function readPageActivity() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tab || !/^https?:/.test(tab.url || '')) return { phase: 'unavailable', reason: 'select_application_tab' };
+  const activity = activityForTab(tab.id), generation = activity.generation;
+  let timer;
+  try {
+    const page = await Promise.race([pageRead(tab.id, 'page-activity'), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('page_activity_timeout')), 2000);
+    })]);
+    const [current] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!page || page.changed || current?.id !== tab.id || current?.url !== tab.url || activity.generation !== generation) {
+      return { phase: 'unavailable', reason: 'page_changed' };
+    }
+    const network = activity.network.snapshot();
+    const phase = page.readyState !== 'complete' ? 'loading' : !page.settled || !network.idle ? 'busy' :
+      activity.navigationObserved ? 'quiet' : 'partial';
+    return { phase, tabId: tab.id, documentInstanceId: page.documentInstanceId, network,
+      domSettled: page.settled === true, navigationObserved: activity.navigationObserved };
+  } catch (_) { return { phase: 'unavailable', reason: 'page_observation_unavailable' }; }
+  finally { clearTimeout(timer); }
+}
 function personaWorkTransition(action) {
   const next = personaWorkQueue.then(action); personaWorkQueue = next.catch(() => undefined); return next;
 }
@@ -435,6 +466,9 @@ function renewAfter428(details, run) {
 
 function recordRequestStart(details) {
   if (details.tabId < 0) return Promise.resolve();
+  const activity = activityForTab(details.tabId);
+  activity.network.request(details.requestId);
+  if (details.type === 'main_frame') { activity.navigationObserved = true; activity.generation++; }
   return updateJourneys((state) => {
     const existing = state.requests[details.requestId];
     if (existing) {
@@ -486,6 +520,7 @@ function recordHeaders(details) {
 }
 function recordNetworkEnd(details, failed) {
   if (details.tabId < 0) return Promise.resolve();
+  activityForTab(details.tabId).network.complete(details.requestId);
   return updateJourneys((state) => {
     const request = state.requests[details.requestId];
     if (!request) return;
@@ -526,6 +561,11 @@ listen(chrome.webRequest.onBeforeRedirect, recordRedirect);
 listen(chrome.webRequest.onCompleted, (details) => recordNetworkEnd(details, false), ['responseHeaders']);
 listen(chrome.webRequest.onErrorOccurred, (details) => recordNetworkEnd(details, true));
 function navigation(how, details) {
+  if (details.tabId >= 0) {
+    const activity = activityForTab(details.tabId);
+    activity.network.touch();
+    if (details.frameId === 0) activity.generation++;
+  }
   return updateJourneys((state) => {
     if (state.journey && state.journey.contextStatus === 'active') appendEvent(state.journey, {
       type: 'navigation', how, at: Network.at(details.timeStamp), url: details.url,
@@ -778,6 +818,7 @@ globalThis.treadwayJournalStreamError = async (error) => {
   notifyPanel({ refreshLiveStream: true });
 };
 const handlers = {
+  'page-activity': () => readPageActivity(),
   'journal-read': (message, sender) => {
     if (sender.url !== 'chrome-extension://' + chrome.runtime.id + '/sidepanel.html') throw new Error('Journal reads require the recorder panel or owned worker');
     return readJournalPage(message);
