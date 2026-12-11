@@ -21,6 +21,8 @@
   let fillRequestId = null, fillCancelled = false, lastRenewalError = '';
   let journeyNameRevision = 0;
   let naming = false;
+  let recordingAction = null, recordingStateKnown = false;
+  let refreshRevision = 0;
   const historyLinks = new Map();
   let historyScope = null;
 
@@ -371,8 +373,54 @@
   }
 
   // ---- journey ---------------------------------------------------------------
+  function renderRecordingControl() {
+    const running = Boolean(status.journey);
+    // Keep distinct commands: a delayed click from another panel must never
+    // toggle a stopped run back on. Only one action is visible to the operator.
+    const stopping = recordingAction === 'stop';
+    $('start').hidden = running || stopping;
+    $('stop').hidden = !running && !stopping;
+    $('start').textContent = !recordingStateKnown ? 'Checking recording…' : recordingAction === 'start' ? 'Starting…' :
+      status.finished ? 'Recording stopped · save pending' : 'Start recording';
+    $('stop').textContent = stopping || status.journey?.contextStatus === 'stopping' ? 'Stopping and saving…' : 'Stop and save';
+    $('start').disabled = !recordingStateKnown || Boolean(recordingAction) || saving || running || Boolean(status.finished) || !personas.length;
+    $('stop').disabled = !recordingStateKnown || Boolean(recordingAction) || saving || !running || status.journey?.contextStatus === 'stopping';
+  }
+
+  function recordingCommand(kind, action) {
+    return async () => {
+      if (recordingAction || !recordingStateKnown) return;
+      recordingAction = kind;
+      renderRecordingControl();
+      try { await action(); }
+      catch (error) { say(error.message, 'error'); }
+      finally {
+        // A periodic refresh must not re-enable this command while its outcome
+        // is pending. Reconcile from the background before accepting another.
+        try { await refresh(); }
+        catch (error) { say(error.message, 'error'); }
+        recordingAction = null;
+        renderRecordingControl();
+      }
+    };
+  }
+
   async function refresh() {
-    status = await ask({ kind: 'status' });
+    const revision = ++refreshRevision;
+    let latest;
+    try { latest = await ask({ kind: 'status' }); }
+    catch (error) {
+      if (revision === refreshRevision) {
+        recordingStateKnown = false;
+        $('status').textContent = 'Recording state unavailable · recording controls disabled.';
+        $('status').className = 'status idle';
+        renderRecordingControl();
+      }
+      throw error;
+    }
+    if (revision !== refreshRevision) return;
+    status = latest;
+    recordingStateKnown = true;
     const running = Boolean(status.journey);
     const line = $('status');
     if (running) {
@@ -383,11 +431,10 @@
       line.className = 'status recording';
     } else {
       line.textContent = status.finished ? 'Journey stopped; ' + status.pendingRequests + ' pending request(s); save the latest snapshot or finish incomplete.' :
-        status.preparation?.status === 'active' ? 'Preparing · browsing context active; no journey recording' : 'No journey running';
+        status.preparation?.status === 'active' ? 'Not recording · browsing context active' : 'Not recording';
       line.className = 'status idle';
     }
-    $('start').disabled = running || Boolean(status.finished) || !personas.length;
-    $('stop').disabled = !running;
+    renderRecordingControl();
     const active = running && status.journey.contextStatus === 'active';
     const boundPersona = status.journey?.persona;
     $('fill').textContent = boundPersona ? 'Fill all as ' + boundPersona.label : 'Fill all';
@@ -658,8 +705,8 @@
   }));
   $('reload-personas').addEventListener('click', guarded(loadPersonas));
   $('save-settings').addEventListener('click', guarded(saveSettings));
-  $('start').addEventListener('click', guarded(start));
-  $('stop').addEventListener('click', guarded(stop));
+  $('start').addEventListener('click', recordingCommand('start', start));
+  $('stop').addEventListener('click', recordingCommand('stop', stop));
   $('renew-context').addEventListener('click', guarded(renewContext));
   $('fill').addEventListener('click', guarded(fill));
   $('cancel-fill').addEventListener('click', guarded(() => cancelFill()));

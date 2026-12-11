@@ -83,3 +83,90 @@ test('full content reinjection preserves one attachment, filler ownership and hu
   assert.equal(changes[0].documentInstanceId, original.documentInstanceId);
   assert.equal(fills[0].documentId, changes[0].documentId);
 });
+
+test('one visible recording action survives refresh and stays locked until a transition resolves', { skip: !playwright, timeout: 45000 }, async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'recorder-controls-'));
+  let context;
+  t.after(async () => { await context?.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  context = await playwright.chromium.launchPersistentContext(path.join(directory, 'profile'), {
+    headless: true, channel: 'chromium', chromiumSandbox: true,
+    ...(process.env.RECORDER_CHROMIUM_BIN ? { executablePath: process.env.RECORDER_CHROMIUM_BIN } : {}),
+    args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension],
+  });
+  const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+  const extensionId = new URL(worker.url()).host;
+  await worker.evaluate(() => chrome.storage.local.set({ captureStorage: 'downloads',
+    settings: { safeyoloMode: 'off', recordSecrets: false },
+    personaText: JSON.stringify({ personas: [{ id: 'riley', role: 'participant', facts: { given_name: 'Riley' } }] }),
+  }));
+  const app = await context.newPage();
+  await app.route('http://app.example.test/**', route => route.fulfill({ contentType: 'text/html',
+    body: '<!doctype html><label>Given name<input name="given_name"></label><button>Continue</button>' }));
+  await app.goto('http://app.example.test/controls');
+  const panel = await context.newPage();
+  await panel.goto('chrome-extension://' + extensionId + '/sidepanel.html');
+  await until(() => panel.locator('#start').isEnabled(), 'idle action ready');
+  assert.equal(await panel.locator('#start').textContent(), 'Start recording');
+  assert.equal(await panel.locator('#stop').isVisible(), false);
+  await panel.locator('#journey-name').fill('Synthetic refresh continuity');
+  // Hold a command reply after the background has applied it. Periodic status
+  // reads still complete, but must not re-enable a pending operator command.
+  const hold = kind => panel.evaluate(kind => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    globalThis.fixtureReleaseRecordingCommand = null;
+    chrome.runtime.sendMessage = async message => {
+      const result = await send(message);
+      if (message.kind === kind) await new Promise(resolve => { globalThis.fixtureReleaseRecordingCommand = resolve; });
+      return result;
+    };
+  }, kind);
+  await hold('start');
+  await app.bringToFront(); await panel.locator('#start').click();
+  const run = await until(() => worker.evaluate(async () => (await chrome.storage.session.get('journey')).journey?.contextFields.run), 'started run');
+  await until(() => panel.evaluate(() => Boolean(fixtureReleaseRecordingCommand)), 'pending Start reply');
+  await new Promise(resolve => setTimeout(resolve, 5200));
+  assert.equal(await panel.locator('#stop').isVisible(), true);
+  assert.equal(await panel.locator('#stop').isEnabled(), false);
+  assert.equal(await panel.locator('#start').isVisible(), false);
+  await panel.evaluate(() => fixtureReleaseRecordingCommand());
+  await until(() => panel.locator('#stop').isEnabled(), 'recording action ready');
+  await app.reload();
+  await app.getByLabel('Given name').fill('After refresh');
+  await app.getByLabel('Given name').blur();
+  await until(() => worker.evaluate(async () => (await chrome.storage.session.get('journey')).journey.events.some(event =>
+    event.type === 'field' && event.value === 'After refresh')), 'human input after refresh');
+  await panel.reload();
+  await until(() => panel.locator('#stop').isEnabled(), 'panel reattaches to recording');
+  assert.equal(await panel.locator('#start').isVisible(), false);
+  assert.match(await panel.locator('#status').textContent(), /Recording "Synthetic refresh continuity"/);
+  assert.equal(await worker.evaluate(async () => (await chrome.storage.session.get('journey')).journey.contextFields.run), run);
+  await hold('stop');
+  // Force a save failure: the stopped capture must stay available, never appear
+  // as a new recording or silently disappear after the operator's Stop.
+  await panel.evaluate(() => { chrome.downloads.download = async () => { throw new Error('Synthetic download unavailable'); }; });
+  await panel.locator('#stop').click();
+  await until(() => panel.evaluate(() => Boolean(fixtureReleaseRecordingCommand)), 'pending Stop reply');
+  await new Promise(resolve => setTimeout(resolve, 5200));
+  assert.equal(await panel.locator('#stop').isVisible(), true);
+  assert.equal(await panel.locator('#stop').isEnabled(), false);
+  assert.equal(await panel.locator('#start').isVisible(), false);
+  await panel.evaluate(() => fixtureReleaseRecordingCommand());
+  await until(() => panel.locator('#stop').isHidden(), 'stopped capture reconciled');
+  assert.equal(await panel.locator('#start').isEnabled(), false);
+  assert.match(await panel.locator('#start').textContent(), /save pending/);
+  assert.equal(await panel.locator('#save-again').isVisible(), true);
+  assert.equal(await worker.evaluate(async () => (await chrome.storage.session.get('finished')).finished.contextFields.run), run);
+  assert.equal(await worker.evaluate(async () => Boolean((await chrome.storage.session.get('journey')).journey)), false);
+  await panel.evaluate(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    globalThis.fixtureStatusUnavailable = true;
+    chrome.runtime.sendMessage = message => message.kind === 'status' && fixtureStatusUnavailable ?
+      Promise.reject(new Error('Synthetic background unavailable')) : send(message);
+  });
+  await until(async () => (await panel.locator('#status').textContent()).includes('Recording state unavailable'), 'unknown recording state');
+  assert.equal(await panel.locator('#start').isEnabled(), false);
+  assert.equal(await panel.locator('#stop').isVisible(), false);
+  await panel.evaluate(() => { fixtureStatusUnavailable = false; });
+  await until(async () => (await panel.locator('#status').textContent()).includes('Journey stopped'), 'state read recovered');
+  assert.equal(await worker.evaluate(async () => (await chrome.storage.session.get('finished')).finished.contextFields.run), run);
+});
