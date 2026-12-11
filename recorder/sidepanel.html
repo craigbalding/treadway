@@ -11,7 +11,7 @@
     <h1>Treadway Flow Recorder</h1>
     <p id="extension-version" class="hint"></p>
     <p id="live-output-status" class="hint" role="status">Live journal output not connected</p>
-    <p id="status" class="status idle">No journey running</p>
+    <p id="status" class="status idle" role="status" aria-live="polite">Checking recording state…</p>
     <p id="runtime-readiness" class="hint" role="status">Checking recorder readiness…</p>
     <button id="renew-context" hidden disabled>Renew context</button>
   </header>
@@ -33,8 +33,8 @@
     </div>
     <p id="naming-status" class="hint" role="status" aria-live="polite" hidden></p>
     <div class="row">
-      <button id="start" class="primary">Start</button>
-      <button id="stop" disabled>Stop and save</button>
+      <button id="start" class="primary" disabled>Checking recording…</button>
+      <button id="stop" class="primary" hidden disabled>Stop and save</button>
     </div>
     <div class="row" id="recording-actions">
       <button id="fill" disabled>Fill all</button>
