@@ -33,8 +33,8 @@
     </div>
     <p id="naming-status" class="hint" role="status" aria-live="polite" hidden></p>
     <div class="row">
-      <button id="start" class="primary" disabled>Checking recording…</button>
-      <button id="stop" class="primary" hidden disabled>Stop and save</button>
+      <button id="start" class="record-control" type="button" aria-label="Checking recording…" title="Checking recording…" disabled><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="7"/></svg><span class="sr-only">Checking recording…</span></button>
+      <button id="stop" class="record-control recording" type="button" aria-label="Stop and save" title="Stop and save" hidden disabled><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><rect x="5" y="5" width="14" height="14" rx="1"/></svg><span class="sr-only">Stop and save</span></button>
     </div>
     <div class="row" id="recording-actions">
       <button id="fill" disabled>Fill all</button>

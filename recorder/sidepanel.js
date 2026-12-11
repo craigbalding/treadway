@@ -380,9 +380,17 @@
     const stopping = recordingAction === 'stop';
     $('start').hidden = running || stopping;
     $('stop').hidden = !running && !stopping;
-    $('start').textContent = !recordingStateKnown ? 'Checking recording…' : recordingAction === 'start' ? 'Starting…' :
-      status.finished ? 'Recording stopped · save pending' : 'Start recording';
-    $('stop').textContent = stopping || status.journey?.contextStatus === 'stopping' ? 'Stopping and saving…' : 'Stop and save';
+    const labels = {
+      start: !recordingStateKnown ? 'Checking recording…' : recordingAction === 'start' ? 'Starting…' :
+        status.finished ? 'Recording stopped · save pending' : 'Start recording',
+      stop: stopping || status.journey?.contextStatus === 'stopping' ? 'Stopping and saving…' : 'Stop and save',
+    };
+    for (const [id, label] of Object.entries(labels)) {
+      $(id).querySelector('.sr-only').textContent = label;
+      $(id).setAttribute('aria-label', label);
+      $(id).title = label;
+      $(id).setAttribute('aria-busy', String(Boolean(recordingAction)));
+    }
     $('start').disabled = !recordingStateKnown || Boolean(recordingAction) || saving || running || Boolean(status.finished) || !personas.length;
     $('stop').disabled = !recordingStateKnown || Boolean(recordingAction) || saving || !running || status.journey?.contextStatus === 'stopping';
   }
