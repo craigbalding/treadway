@@ -135,10 +135,9 @@ Use the intended test profile. Fill all acts only in the active tab's top frame.
    the declaration still matches this journey or has expired. Later browsing is
    not added to the stopped recording. Another owner's declaration is left intact.
    An uncertain restoration is recorded and needs explicit renewal; application
-   requests are never replayed. **End browsing context** stops preparation renewal
-   and clears only this recorder's own declaration. Close the browser or end the
-   browsing context when finished; stop it when the engagement ends. Standalone
-   browsers make no SafeYOLO context calls.
+   requests are never replayed. Close the browser when finished; engagement
+   cleanup must stop preparation renewal. Standalone browsers make no SafeYOLO
+   context calls.
 
 The file is `Treadway/journeys/<run>.json` under Downloads, or `journeys/<run>.json`
 in a chosen folder. A Downloads save is acknowledged only when Chrome reports

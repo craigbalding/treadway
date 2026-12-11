@@ -42,7 +42,6 @@
     $('renew-context').hidden = journey ? !journey.safeyolo?.enabled || !journey.contextRenewalError : !preparation?.error;
     $('renew-context').textContent = journey ? 'Renew context' : 'Renew browsing context';
     $('renew-context').disabled = renewing || Boolean(journey && journey.contextStatus !== 'active');
-    $('end-browsing').hidden = Boolean(journey) || !preparation?.safeyolo?.enabled;
     const error = journey?.contextRenewalError || (!journey && preparation?.error);
     if (error && error !== lastRenewalError) say('Context renewal ' +
       ((journey?.contextRenewalStatus || preparation?.status) === 'unconfirmed' ? 'is unconfirmed' : 'failed') + ': ' + error, 'warning');
@@ -662,10 +661,6 @@
   $('start').addEventListener('click', guarded(start));
   $('stop').addEventListener('click', guarded(stop));
   $('renew-context').addEventListener('click', guarded(renewContext));
-  $('end-browsing').addEventListener('click', guarded(async () => {
-    await ask({ kind: 'end-preparation' });
-    say('Browsing context ended. Open the recorder again to prepare another session.');
-  }));
   $('fill').addEventListener('click', guarded(fill));
   $('cancel-fill').addEventListener('click', guarded(() => cancelFill()));
   $('suggest-journey').addEventListener('click', guarded(suggestJourneyName));
