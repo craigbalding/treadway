@@ -21,10 +21,16 @@
     <label>Persona
       <select id="persona"></select>
     </label>
-    <label>Journey name
+    <label for="journey-name">Journey name</label>
+    <div class="row journey-name-row">
       <input id="journey-name" placeholder="Describe the journey" autocomplete="off">
-    </label>
-    <button id="suggest-journey" type="button">Suggest a journey name</button>
+      <button id="suggest-journey" class="icon-button" type="button" aria-label="Suggest a journey name" title="Suggest a journey name">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="m4 18 12-12 3 3L7 21z"></path>
+          <path d="m13 9 3 3M5 3v4M3 5h4M19 2v4M17 4h4M20 17v4M18 19h4"></path>
+        </svg>
+      </button>
+    </div>
     <div class="row">
       <button id="start" class="primary">Start</button>
       <button id="stop" disabled>Stop and save</button>
