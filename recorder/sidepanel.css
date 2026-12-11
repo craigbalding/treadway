@@ -72,3 +72,4 @@ legend { padding: 0 4px; font-weight: 600; }
 .field-located { border-color: var(--ok); }
 #runtime-readiness[data-state="error"], #inference-readiness[data-state="error"] { color: var(--warning); }
 #runtime-readiness[data-state="ready"], #inference-readiness[data-state="ready"] { color: var(--ok); }
+#naming-status[data-state="error"] { color: var(--error); }
