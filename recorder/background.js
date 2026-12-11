@@ -8,6 +8,7 @@ const Network = globalThis.TreadwayNetwork;
 const DEFAULT_SETTINGS = { safeyoloKey: '', safeyoloMode: 'auto', jevKey: '', ttlMinutes: 20, recordSecrets: true,
   llmProvider: 'openai', llmModel: 'gpt-6-luna', llmKey: '', llmBaseURL: '', llmTimeoutMs: 30000 };
 const RENEW_ALARM = 'treadway-context-renew';
+const PREPARATION_ALARM = 'treadway-preparation-renew';
 const inferenceRequests = new Map();
 const exportKeys = new Set();
 
@@ -156,6 +157,89 @@ async function broadcastRecording(active, recordSecrets) {
 }
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
 
+async function preparationOwner(agent) {
+  const { preparationOwner: saved } = await chrome.storage.local.get('preparationOwner');
+  if (saved?.fields?.agent === agent && Context.sameContext(saved.header, saved.fields)) return saved;
+  const owner = Context.buildPreparationContext(agent);
+  // This non-secret ownership identity survives extension reload. Renewal state
+  // remains session-local: opening the panel explicitly resumes browsing.
+  await chrome.storage.local.set({ preparationOwner: owner });
+  return owner;
+}
+async function declarePreparation(owner, integration, settings) {
+  let preparation = { context: owner.header, contextFields: owner.fields,
+    safeyolo: { enabled: true, mode: integration.mode }, status: 'unconfirmed' };
+  await chrome.storage.session.set({ preparation });
+  try {
+    const reply = await Context.declareContext(integration.request, settings.safeyoloKey, owner.header, Math.round(settings.ttlMinutes * 60));
+    if (!Context.sameContext(reply.context, owner.header) || !Number.isFinite(reply.expires_in) || reply.expires_in <= 0) {
+      throw new Error('Preparation context acknowledgement did not match');
+    }
+    preparation = { ...preparation, status: 'active', expiresAt: new Date(Date.now() + reply.expires_in * 1000).toISOString() };
+    await chrome.storage.session.set({ preparation });
+    return preparation;
+  } catch (error) {
+    await chrome.storage.session.set({ preparation: { ...preparation, error: error.message } });
+    throw error;
+  }
+}
+function prepareBrowsing({ source = 'panel', retry = false } = {}) {
+  return transition(async () => {
+    const before = await chrome.storage.session.get(['journey', 'preparation']);
+    if (before.journey || (source === 'automatic' && before.preparation?.status !== 'active')) return null;
+    if (before.preparation?.error && !retry) throw new Error('Browsing context needs an explicit renewal: ' + before.preparation.error);
+    try {
+      const settings = await readSettings();
+      const integration = await TreadwaySafeyolo.connect(settings);
+      if (!integration.enabled) {
+        await chrome.storage.session.set({ preparation: null });
+        return null;
+      }
+      const owner = await preparationOwner(integration.current.agent);
+      if (integration.current.context && !Context.sameContext(integration.current.context, owner.header)) {
+        throw new Error('Another declared context is active; it was left intact');
+      }
+      return await declarePreparation(owner, integration, settings);
+    } catch (error) {
+      const { preparation } = await chrome.storage.session.get('preparation');
+      await chrome.storage.session.set({ preparation: { ...preparation,
+        status: preparation?.status === 'unconfirmed' ? 'unconfirmed' : 'failed', error: error.message } });
+      throw error;
+    }
+    finally { await schedulePreparationRenewal(); }
+  });
+}
+function endPreparation() {
+  return transition(async () => {
+    const { journey, preparation } = await chrome.storage.session.get(['journey', 'preparation']);
+    if (journey) throw new Error('Stop and save the recording before ending browsing');
+    if (chrome.alarms) await chrome.alarms.clear(PREPARATION_ALARM);
+    if (preparation?.safeyolo?.enabled) {
+      await chrome.storage.session.set({ preparation: { ...preparation, status: 'ending' } });
+      try {
+        const settings = await readSettings(), request = TreadwaySafeyolo.requestFor(preparation);
+        const current = await Context.readContext(request, settings.safeyoloKey);
+        if (Context.sameContext(current.context, preparation.context)) await Context.clearContext(request, settings.safeyoloKey);
+      } catch (error) {
+        await chrome.storage.session.set({ preparation: { ...preparation, status: 'unconfirmed', error: 'Ending browsing was not confirmed: ' + error.message } });
+        throw error;
+      }
+    }
+    await chrome.storage.session.set({ preparation: null });
+    return { ended: true };
+  });
+}
+async function schedulePreparationRenewal() {
+  if (!chrome.alarms) return;
+  const { journey, preparation } = await chrome.storage.session.get(['journey', 'preparation']);
+  if (journey || preparation?.status !== 'active' || preparation.error) {
+    await chrome.alarms.clear(PREPARATION_ALARM); return;
+  }
+  const expiry = Date.parse(preparation.expiresAt);
+  if (Number.isFinite(expiry)) await chrome.alarms.create(PREPARATION_ALARM,
+    { when: Math.max(Date.now() + 1000, Date.now() + (expiry - Date.now()) / 2) });
+}
+
 function startJourney({ persona, journeyName }) {
   return transition(async () => {
     persona = TreadwayPersonas.parsePersonas(JSON.stringify({ personas: [persona] }))[0];
@@ -167,7 +251,8 @@ function startJourney({ persona, journeyName }) {
     if (before.finished) throw new Error('Save or close the stopped journey first');
     const integration = await TreadwaySafeyolo.connect(settings);
     const current = integration.current || { agent: 'standalone' };
-    if (integration.enabled && current.context) throw new Error('Another declared context is active; finish it before starting a recording');
+    const preparation = integration.enabled ? await preparationOwner(current.agent) : null;
+    if (integration.enabled && current.context && !Context.sameContext(current.context, preparation.header)) throw new Error('Another declared context is active; finish it before starting a recording');
     const startedAt = new Date();
     const context = Context.buildContext({ agent: current.agent, persona, journey: journeyName, startedAt });
     const journey = {
@@ -184,6 +269,7 @@ function startJourney({ persona, journeyName }) {
     // An uncertain declaration is recoverable with Stop; a second Start never
     // silently overwrites it or retries a potentially applied declaration.
     await updateJourneys((state) => { state.journey = journey; });
+    if (chrome.alarms) await chrome.alarms.clear(PREPARATION_ALARM);
     try {
       const declared = integration.enabled ? await Context.declareContext(integration.request, settings.safeyoloKey, context.header, Math.round(settings.ttlMinutes * 60)) : null;
       await updateJourneys((state) => {
@@ -224,27 +310,42 @@ function stopJourney() {
     const drains = await broadcastRecording(false, settings.recordSecrets);
     let clearError = null;
     let clearSkipped = null;
+    let restored = null;
     try {
       const own = (await chrome.storage.session.get('journey')).journey;
       if (own.safeyolo?.enabled !== false) {
         const request = TreadwaySafeyolo.requestFor(own);
         const current = await Context.readContext(request, settings.safeyoloKey);
-        if (Context.sameContext(current.context, own.context)) await Context.clearContext(request, settings.safeyoloKey);
-        else if (current.context) clearSkipped = 'different_declared_context';
+        if (current.agent !== own.contextFields.agent) throw new Error('The API key belongs to a different agent');
+        if (!current.context || Context.sameContext(current.context, own.context)) {
+          const owner = await preparationOwner(current.agent);
+          restored = await declarePreparation(owner, { request, mode: own.safeyolo.mode }, settings);
+        }
+        else if (current.context) {
+          clearSkipped = 'different_declared_context';
+          await chrome.storage.session.set({ preparation: { status: 'failed', error: 'Another declared context is active; it was left intact' } });
+        }
       }
-    } catch (error) { clearError = error.message; }
-    return updateJourneys((state) => {
+    } catch (error) {
+      clearError = error.message;
+      const { preparation } = await chrome.storage.session.get('preparation');
+      await chrome.storage.session.set({ preparation: { ...preparation, status: 'unconfirmed', error: error.message } });
+    }
+    const result = await updateJourneys((state) => {
       const journey = state.journey;
       appendEvent(journey, { type: 'content_flush', frames: drains });
-      appendEvent(journey, clearError ? { type: 'context_clear_failed', error: clearError } :
-        clearSkipped ? { type: 'context_clear_skipped', reason: clearSkipped } : { type: 'context_cleared' });
+      appendEvent(journey, clearError ? { type: 'context_restore_failed', error: clearError } :
+        clearSkipped ? { type: 'context_clear_skipped', reason: clearSkipped } :
+        restored ? { type: 'context_restored', context: restored.context } : { type: 'context_cleared' });
       journey.stoppedAt = new Date().toISOString();
-      journey.contextStatus = clearError ? 'clear_unconfirmed' : clearSkipped ? 'not_owned' : 'cleared';
+      journey.contextStatus = clearError ? 'restore_unconfirmed' : clearSkipped ? 'not_owned' : restored ? 'preparing' : 'cleared';
       state.finished = journey;
       state.journey = null;
       return { finished: forExport(state, journey), clearError, clearSkipped,
         pendingRequests: pendingRequests(state, journey.contextFields.run).length };
     });
+    await schedulePreparationRenewal();
+    return result;
   });
 }
 
@@ -305,6 +406,10 @@ async function scheduleRenewal() {
 }
 if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === PREPARATION_ALARM) {
+      prepareBrowsing({ source: 'automatic' }).catch(() => notifyPanel({ level: 'error', text: 'Browsing context renewal failed. Renew explicitly before continuing.' }));
+      return;
+    }
     if (alarm.name !== RENEW_ALARM) return;
     chrome.storage.session.get('journey').then(({ journey }) => journey && renewJourneyContext({ expectedRun: journey.contextFields.run, source: 'automatic' }))
       .catch(() => notifyPanel({ level: 'error', text: 'Automatic context renewal failed. Check the recording before continuing.' }));
@@ -312,6 +417,7 @@ if (chrome.alarms) {
   // The stored recording owns renewal after service-worker suspension. Do not
   // revive a stopped recording or replace a different declared context.
   scheduleRenewal().catch(() => undefined);
+  schedulePreparationRenewal().catch(() => undefined);
 }
 
 let renewing = null;
@@ -689,16 +795,18 @@ const handlers = {
   }),
   status: async () => {
     await journalQueue;
-    const state = await chrome.storage.session.get(['journey', 'finished', 'requests', 'liveStream']);
+    const state = await chrome.storage.session.get(['journey', 'finished', 'requests', 'liveStream', 'preparation']);
     state.requests = state.requests || {};
     const journey = state.journey || state.finished;
     const page = [...(journey?.events || [])].reverse().find(event => event.contentVersion);
-    return { journey: forExport(state, state.journey), finished: forExport(state, state.finished), liveStream: state.liveStream || null, fillBusy: Boolean(fillInProgress || completionInProgress),
+    return { journey: forExport(state, state.journey), finished: forExport(state, state.finished), preparation: state.preparation || null, liveStream: state.liveStream || null, fillBusy: Boolean(fillInProgress || completionInProgress),
       runtime: { version: chrome.runtime.getManifest().version, ready: true, contentVersion: page?.contentVersion || null,
         contentReady: page ? page.contentVersion === chrome.runtime.getManifest().version : null },
       pendingRequests: journey ? pendingRequests(state, journey.contextFields.run).length : 0 };
   },
   start: (message) => startJourney(message),
+  'prepare-browsing': message => prepareBrowsing({ retry: Boolean(message.retry) }),
+  'end-preparation': () => endPreparation(),
   'renew-context': () => renewJourneyContext(),
   stop: () => stopJourney(),
   marker: async (message) => {

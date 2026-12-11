@@ -116,7 +116,8 @@ Use the intended test profile. Fill all acts only in the active tab's top frame.
 
 ## Demonstrate a journey
 
-1. Pick a persona and name the journey. **Suggest name** uses the application brief and observed page metadata; suggestions remain editable. **Start** begins standalone capture, or reads the authenticated SafeYolo identity and declares a context containing `run`, `agent`, `role`, `test` and `persona`.
+1. Opening the panel in a managed SafeYOLO browser prepares a separate browsing context (`test=preparing`, `intent=journey-preparation`). It renews while the browser session remains open, so ordinary navigation works before and between recordings. This attribution grants no target access and does not establish an authenticated role. Other owners' declarations are left intact; coordinate concurrent agent traffic before browsing.
+   Pick a persona and name the journey. The wand beside the name uses the application brief and observed page metadata; suggestions remain editable. **Start** replaces only this recorder's preparation context with a journey context containing `run`, `agent`, `role`, `test` and `persona`.
    Each run has a timestamp and random suffix; a journey's `test` name is stable.
 2. Sign in normally. **Mark authenticated** can include the account you observed.
    This is an operator annotation, not an application principal check.
@@ -130,9 +131,14 @@ Use the intended test profile. Fill all acts only in the active tab's top frame.
    requests. An application's
    own 428 does not trigger renewal.
 5. **Stop and save** stops new capture, interrupts any fill, drains available
-   content-script messages, and clears the declaration only if it still matches
-   this journey. Another owner's declaration is left intact. A declaration or
-   clear with an uncertain outcome stays explicitly recorded.
+   content-script messages, and restores the separate preparation context only if
+   the declaration still matches this journey or has expired. Later browsing is
+   not added to the stopped recording. Another owner's declaration is left intact.
+   An uncertain restoration is recorded and needs explicit renewal; application
+   requests are never replayed. **End browsing context** stops preparation renewal
+   and clears only this recorder's own declaration. Close the browser or end the
+   browsing context when finished; stop it when the engagement ends. Standalone
+   browsers make no SafeYOLO context calls.
 
 The file is `Treadway/journeys/<run>.json` under Downloads, or `journeys/<run>.json`
 in a chosen folder. A Downloads save is acknowledged only when Chrome reports
