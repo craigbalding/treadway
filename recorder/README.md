@@ -119,6 +119,17 @@ Use the intended test profile. Fill all acts only in the active tab's top frame.
 1. Opening the panel in a managed SafeYOLO browser prepares a separate browsing context (`test=preparing`, `intent=journey-preparation`). It renews while the browser session remains open, so ordinary navigation works before and between recordings. This attribution grants no target access and does not establish an authenticated role. Other owners' declarations are left intact; coordinate concurrent agent traffic before browsing.
    Pick a persona and name the journey. The wand beside the name uses the application brief and observed page metadata; suggestions remain editable. The red circle (**Start recording**, shown in its tooltip and accessible label) replaces only this recorder's preparation context with a journey context containing `run`, `agent`, `role`, `test` and `persona`. The control then becomes a gently pulsing stop square (**Stop and save**), and the status names the recording and shows a recording dot. Reduced-motion preferences disable the pulse; shape and status still identify the state. Refreshing an application page or reopening the panel keeps the current recording; only an explicit Stop ends it. Start/Stop remain disabled while their result is pending or the background state cannot be confirmed. A stopped capture awaiting a save must be saved or explicitly discarded before another recording starts.
    Each run has a timestamp and random suffix; a journey's `test` name is stable.
+   **Page activity** is a passive hint for the selected application tab, before,
+   during and after recording. It uses the library's shared network-idle state
+   (500 ms without observed pending HTTP requests) and the filler's existing DOM
+   settle check (150 ms). Loading/working changes to quiet, and later requests or
+   DOM changes can make it busy again. Quiet is not an application success check
+   or a promise that a future timer will do nothing. WebSocket message activity
+   is not observed; an open streaming HTTP response can remain busy. If the
+   worker started watching after navigation, earlier requests are unknown and
+   the hint stays qualified. Failed/stale observations show unavailable rather
+   than retaining an old quiet indication. The hint makes no application calls
+   and does not block navigation or recording.
 2. Sign in normally. **Mark authenticated** can include the account you observed.
    This is an operator annotation, not an application principal check.
 3. Add a step name and its expected outcome before the next meaningful action.

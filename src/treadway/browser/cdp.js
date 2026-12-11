@@ -10,6 +10,7 @@ const fs = require("fs");
 const path = require("path");
 const { createCdpProxy } = require("./cdp-proxy");
 const diagnostics = require('./diagnostics.js');
+const { createNetworkActivity } = require('./network-activity.js');
 
 // ---------------------------------------------------------------------------
 // CDP client wrapper (command/event multiplexer over raw WebSocket)
@@ -1097,7 +1098,7 @@ async function evalJS(cdp, expression) {
 async function waitForNetworkIdle(cdp, timeoutMs = 5000, quietMs = 500) {
   if (![timeoutMs, quietMs].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error("Positive idle deadlines required");
   return new Promise(resolve => {
-    const requests = new Set();
+    const activity = createNetworkActivity({ quietMs });
     let quiet;
     const cleanup = () => {
       clearTimeout(quiet); clearTimeout(deadline);
@@ -1105,10 +1106,10 @@ async function waitForNetworkIdle(cdp, timeoutMs = 5000, quietMs = 500) {
       cdp.off("Network.loadingFailed", onDone);
       cdp.off("Network.loadingFinished", onDone);
     };
-    const finish = idle => { cleanup(); resolve({ idle, pending: requests.size, coverage: "requests_since_attachment" }); };
-    const check = () => { clearTimeout(quiet); if (!requests.size) quiet = setTimeout(() => finish(true), quietMs); };
-    const onRequest = params => { requests.add(params.requestId); clearTimeout(quiet); };
-    const onDone = params => { requests.delete(params.requestId); check(); };
+    const finish = idle => { cleanup(); resolve({ idle, pending: activity.snapshot().pending, coverage: "requests_since_attachment" }); };
+    const check = () => { clearTimeout(quiet); const state = activity.snapshot(); if (!state.pending) quiet = setTimeout(() => finish(true), Math.max(0, quietMs - state.quietForMs)); };
+    const onRequest = params => { activity.request(params.requestId); clearTimeout(quiet); };
+    const onDone = params => { activity.complete(params.requestId); check(); };
     const deadline = setTimeout(() => finish(false), timeoutMs);
     cdp.on("Network.requestWillBeSent", onRequest);
     cdp.on("Network.loadingFailed", onDone);

@@ -95,6 +95,13 @@
     if (message.kind === 'recorder-readiness') {
       reply({ ready: true, version: contentVersion, documentInstanceId, url: location.href }); return false;
     }
+    if (message.kind === 'page-activity') {
+      const before = location.href;
+      if (!document.documentElement) { reply({ readyState: document.readyState, settled: false }); return false; }
+      PageFill.waitForSettle(document, 150, 1500).then(result => reply({ ...result,
+        readyState: document.readyState, documentInstanceId, changed: location.href !== before }));
+      return true;
+    }
     if (message.kind === 'highlight-field') {
       const element = PageFill.resolveField(document, message.binding);
       if (!element) { reply({ error: 'The field changed or its binding is ambiguous' }); return false; }

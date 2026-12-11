@@ -8,6 +8,30 @@ const base = { requestId: 'chrome-1', tabId: 7, frameId: 0, documentId: 'doc-a',
   url: 'https://app.example.test/claims', method: 'POST', type: 'xmlhttprequest', timeStamp: 1000 };
 const headers = (id) => [{ name: 'X-SafeYolo-Request-Id', value: id }];
 
+test('page activity observes outside recording and qualifies unknown earlier requests', async () => {
+  const h = createHarness({ frameMessage: async () => ({ readyState: 'complete', settled: true, documentInstanceId: 'fixture-document' }) });
+  await h.command({ kind: 'page-activity' });
+  await new Promise(resolve => setTimeout(resolve, 520));
+  assert.equal((await h.command({ kind: 'page-activity' })).phase, 'partial');
+  const request = { ...base, type: 'main_frame' };
+  await h.emit('webRequest', 'onBeforeRequest', request);
+  const busy = await h.command({ kind: 'page-activity' });
+  assert.equal(busy.phase, 'busy'); assert.equal(busy.network.pending, 1);
+  await h.emit('webRequest', 'onCompleted', { ...request, statusCode: 200 });
+  await new Promise(resolve => setTimeout(resolve, 520));
+  assert.equal((await h.command({ kind: 'page-activity' })).phase, 'quiet');
+  assert.equal(h.session.journey, null, 'activity does not start a recording');
+  assert.equal(h.calls.length, 0, 'activity does not declare contexts or contact the application');
+});
+
+test('page activity from a document replaced during observation is unavailable', async () => {
+  const h = createHarness({ frameMessage: async () => {
+    await h.emit('webNavigation', 'onCommitted', { tabId: 7, frameId: 0, documentId: 'replacement', url: base.url });
+    return { readyState: 'complete', settled: true, documentInstanceId: 'old-document' };
+  } });
+  assert.equal((await h.command({ kind: 'page-activity' })).phase, 'unavailable');
+});
+
 test('a missing read receiver reattaches content scripts, but an uncertain message does not retry', async () => {
   let attached = false; let injections = 0;
   const h = createHarness({
