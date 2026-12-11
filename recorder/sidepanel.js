@@ -374,7 +374,9 @@
     const line = $('status');
     if (running) {
       const journey = status.journey;
-      line.textContent = 'Recording "' + journey.journey + '" as ' + journey.persona.label + ' (' + journey.persona.role + '). ' + journey.events.length + ' events.';
+      const started = Date.parse(journey.startedAt);
+      line.textContent = 'Recording "' + journey.journey + '" as ' + journey.persona.label + ' (' + journey.persona.role + '). ' + journey.events.length + ' events.' +
+        (Number.isFinite(started) ? ' Started ' + new Date(started).toLocaleString() + '.' : '');
       line.className = 'status recording';
     } else {
       line.textContent = status.finished ? 'Journey stopped; ' + status.pendingRequests + ' pending request(s); save the latest snapshot or finish incomplete.' : 'No journey running';
@@ -383,6 +385,11 @@
     $('start').disabled = running || Boolean(status.finished) || !personas.length;
     $('stop').disabled = !running;
     const active = running && status.journey.contextStatus === 'active';
+    const boundPersona = status.journey?.persona;
+    $('fill').textContent = boundPersona ? 'Fill all as ' + boundPersona.label : 'Fill all';
+    $('fill-persona').textContent = boundPersona ? 'Form filling is bound to ' + boundPersona.label +
+      '. Stop and save this recording before using another persona.' :
+      'Choose a persona before starting a recording. Fill all uses that recording\'s persona.';
     for (const id of ['fill', 'authenticated', 'step', 'step-name', 'step-expected', 'observed-account']) $(id).disabled = !active || (id === 'fill' && (filling || status.fillBusy));
     $('persona').disabled = running;
     $('journey-name').disabled = running;
@@ -519,8 +526,13 @@
     try {
       await refresh(); await loadPersonas();
       const persistenceScope = { requestId: fillRequestId, run: status.journey?.contextFields.run };
-      const persona = personas.find(candidate => candidate.id === status.journey?.persona.id);
-      if (!persona) throw new Error('The recording persona is no longer available.');
+      const persona = selectedPersona();
+      const boundPersona = status.journey?.persona;
+      if (!boundPersona) throw new Error('Choose a persona and start a recording before filling.');
+      if (persona.id !== boundPersona.id || persona.role !== boundPersona.role) {
+        throw new Error('This recording uses ' + boundPersona.label + ', but ' + persona.label +
+          ' is selected. No fields were filled. Stop and save, then start a recording with the selected persona.');
+      }
       report = initialReport = await runFill(persona); reports.push(report); renderRemaining(report);
       for (const entry of report.filled) retained.add(filledIdentity(entry));
       for (let round = 0; round < 8 && !fillCancelled && !report.interrupted && report.manual.length && Date.now() < deadline; round++) {

@@ -295,6 +295,14 @@ a later remount can remove a highlight, so also inspect the panel's report.
 
 ## Personas
 
+Choose the filling persona in **Journey** before pressing **Start**. A recording
+keeps that persona until **Stop and save**; the Fill all button names the identity
+it uses. The selectors under **Manage personas** choose profiles to inspect or
+enrich and do not switch a running recording's identity. To use another account,
+save the current recording, choose its persona in Journey, then start a new one.
+Reopening the panel can resume an existing recording; its status shows when it
+started. Changing or refreshing saved persona data does not silently rebind it.
+
 Paste a JSON document containing a `personas` array in Downloads mode, or put it
 in the chosen folder's `personas.json`. `id` and `role` must use letters,
 digits and `_ . : -`. `label` defaults to `id`. `facts` supply fixed values;

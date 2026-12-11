@@ -62,7 +62,7 @@
     const enrich = button('Enrich selected', () => requestWork('enrich'), { id: 'persona-enrich' });
     const cancel = button('Cancel request', () => cancelWork(), { id: 'persona-cancel-work', hidden: true });
     const toolbar = element('div', { class: 'persona-toolbar' }); toolbar.append(createButton, createAgent, enrich, cancel);
-    container.append(element('p', { class: 'persona-help' }, 'Inspect and edit a persona, or select several to enrich from new application context. Your corrections are preserved and generated changes are reviewed before saving.'), toolbar, list, requestCard, workLine, reviewBox, editor);
+    container.append(element('p', { class: 'persona-help' }, 'Inspect and edit personas here. Checkboxes select personas for enrichment, not form filling. Fill all uses the persona bound to the current recording, shown in Journey. Your corrections are preserved and generated changes are reviewed before saving.'), toolbar, list, requestCard, workLine, reviewBox, editor);
 
     async function run(action) {
       if (busy) return;

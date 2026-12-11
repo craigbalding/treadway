@@ -290,6 +290,8 @@ test('records ' + mode + ' React controls, exact flows, frames and secret policy
   const ask = (message) => panel.evaluate((value) => chrome.runtime.sendMessage(value), message);
 
   const persona = (await panel.evaluate((text) => TreadwayPersonas.parsePersonas(text), fixturePersonaText))[0];
+  const otherPersona = fixturePersonas.personas.find(candidate => candidate.id !== persona.id);
+  assert.ok(otherPersona, 'fixture supplies a distinct identity for the fill-binding check');
   persona.secrets.one_time_code = 'FIXTURE_CODE';
   const started = await ask({ kind: 'start', persona, journeyName: 'Submit expense claim' });
   assert.equal(started.error, undefined, started.error);
@@ -316,6 +318,30 @@ test('records ' + mode + ' React controls, exact flows, frames and secret policy
   await waitFor(async () => (await ask({ kind: 'status' })).journey.events.some(e =>
     e.type === 'page' && e.url.includes('identity.example.test/register')), 'discovered sign-in page recorded');
   await app.getByLabel('Verification address').fill('casey@example.test');
+  await waitFor(() => panel.locator('#fill').isEnabled(), 'recording fill is available');
+  assert.match(await panel.locator('#fill').textContent(), new RegExp(persona.label));
+  assert.match(await panel.locator('#fill-persona').textContent(), /Stop and save/);
+  assert.match(await panel.locator('#status').textContent(), /Started /);
+  // An import, restored panel, or scripted refresh can leave a picker value
+  // inconsistent with the immutable recording binding. Never fill the old
+  // identity merely because the recording still references it.
+  await panel.evaluate(id => {
+    const picker = document.getElementById('persona'); picker.disabled = false; picker.value = id;
+    window.fixtureFillDispatches = 0;
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = (message, ...args) => {
+      if (message.kind === 'fill') window.fixtureFillDispatches++;
+      return original(message, ...args);
+    };
+  }, otherPersona.id);
+  await panel.locator('#fill').click();
+  await panel.locator('#messages li').filter({ hasText: 'No fields were filled.' }).first().waitFor();
+  assert.equal(await panel.evaluate(() => window.fixtureFillDispatches), 0,
+    'mismatched selection must stop before any credential-fill dispatch');
+  assert.equal(await app.getByLabel('Verification address').inputValue(), 'casey@example.test');
+  assert.equal((await ask({ kind: 'status' })).journey.persona.id, persona.id,
+    'rejecting a mismatch must preserve the recording identity');
+  await panel.evaluate(id => { document.getElementById('persona').value = id; }, persona.id);
   // No host list was configured. A newly discovered origin can renew context,
   // while the blocked request itself is observed once and never auto-replayed.
   proxy.state.declared = null;
