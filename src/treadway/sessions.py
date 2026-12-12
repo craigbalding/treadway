@@ -117,10 +117,34 @@ class DeadlineResponse(HTTPResponse):
         self.fp = io.BufferedReader(DeadlineReader(raw, deadline))
 
 
-def deadline_client(jar, deadline):
+class HeaderPairs:
+    """The HTTP client mapping interface, retaining ordered duplicate fields."""
+    def __init__(self, pairs):
+        self.pairs = pairs
+
+    def __iter__(self):
+        return (name for name, _ in self.pairs)
+
+    def items(self):
+        return iter(self.pairs)
+
+
+def deadline_client(jar, deadline, *, raw_headers=None):
     def connection(connection_type, host, **kwargs):
         client = connection_type(host, **kwargs)
         client.response_class = lambda *args, **options: DeadlineResponse(*args, deadline=deadline, **options)
+        if raw_headers is not None:
+            send = client.request
+            def request(method, url, body=None, headers=None, **options):
+                # urllib supplies proxy handling, cookies and automatic fields;
+                # http.client writes each original application field separately.
+                automatic = headers or {}
+                original_names = {name.lower() for name, _ in raw_headers}
+                pairs = [*raw_headers, *((name, value) for name, value in automatic.items()
+                                        if name.lower() not in original_names)]
+                raw_headers[:] = pairs
+                return send(method, url, body, HeaderPairs(pairs), **options)
+            client.request = request
         return client
 
     class Plain(HTTPHandler):
@@ -145,6 +169,7 @@ class HttpObservation:
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     body_truncated: bool = False
     body_limit_bytes: int | None = None
+    request_headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     def header(self, name, default=None):
         """Return the first value, ignoring case; ``headers`` retains duplicates.
@@ -218,28 +243,29 @@ class HttpSession:
             raise HttpFailure("actor_http_credentials_incomplete", phase="credentials",
                               error_type=type(error).__name__) from None
 
-    def _request(self, path, method, body, timeout_seconds, *, headers=None, phase="request"):
+    def _request(self, path, method, body, timeout_seconds, *, headers=None, phase="request", raw_headers=None):
         with diag.span('http', phase=phase, method=method, target_ref=diag.reference((self.origin, path))) as trace:
             if method != 'GET':
                 if _read_only.get():
                     raise HttpFailure('read_only_observation_required', phase='prerequisite')
                 diag.checkpoint()
-            response = self._request_observed(path, method, body, timeout_seconds, headers=headers, phase=phase)
+            response = self._request_observed(path, method, body, timeout_seconds, headers=headers, phase=phase,
+                                              raw_headers=raw_headers)
             trace.update(http_status=response.status, complete=response.complete, bytes=len(response.body))
             return response
 
-    def _request_observed(self, path, method, body, timeout_seconds, *, headers=None, phase="request"):
+    def _request_observed(self, path, method, body, timeout_seconds, *, headers=None, phase="request", raw_headers=None):
         url = self._url(path)
         if method not in _HTTP_METHODS or not 0 < timeout_seconds <= MAX_REQUEST_TIMEOUT_SECONDS:
             raise ValueError("bounded_explicit_request_required")
         try:
-            data = encode_body(body)
+            data = body if raw_headers is not None else encode_body(body)
             prepared = dict(headers) if headers is not None else self._headers()
-            if body is not None:
+            if body is not None and raw_headers is None:
                 prepared.setdefault("Content-Type", "application/json")
             request = Request(url, data=data, headers=prepared, method=method)
             deadline = time.monotonic()+timeout_seconds
-            client = deadline_client(self._jar, deadline)
+            client = deadline_client(self._jar, deadline, raw_headers=raw_headers)
         except HttpFailure:
             raise
         except Exception as error:
@@ -276,7 +302,8 @@ class HttpSession:
                 return HttpObservation(self.actor, self.session_id, response.code,
                                        complete and len(content) <= self.max_body_bytes, bytes(content[:self.max_body_bytes]),
                                        tuple(response.headers.items()), len(content) > self.max_body_bytes,
-                                       self.max_body_bytes if len(content) > self.max_body_bytes else None)
+                                       self.max_body_bytes if len(content) > self.max_body_bytes else None,
+                                       tuple(raw_headers if raw_headers is not None else request.header_items()))
         except Exception as error:
             raise HttpFailure("actor_http_observation_incomplete", phase=phase,
                               dispatch="possibly_started", error_type=type(error).__name__) from None
@@ -285,6 +312,32 @@ class HttpSession:
         self._url(path)
         with self._lease():
             return self._request(path, method, body, timeout_seconds, headers=self._headers(headers), phase=phase)
+
+    def request_raw(self, path, *, method='GET', body=None, headers=(), timeout_seconds=30, phase='request'):
+        """Dispatch once with exact body bytes and ordered application headers.
+
+        Explicit fields override the session's default credential headers. Cookie
+        handling, same-origin scope, proxy configuration and deadlines are shared
+        with ordinary requests. This performs no implicit principal probe/retry.
+        """
+        self._url(path)
+        if body is not None and not isinstance(body, bytes):
+            raise ValueError('raw_body_bytes_required')
+        pairs = []
+        for pair in headers:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or not all(isinstance(item, str) for item in pair)):
+                raise ValueError('header_pairs_required')
+            name, value = pair
+            if (not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                    or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                raise ValueError('invalid_header')
+            pairs.append((name, value))
+        with self._lease():
+            explicit = {name.lower() for name, _ in pairs}
+            pairs.extend((name, value) for name, value in self._headers().items() if name.lower() not in explicit)
+            return self._request(path, method, body, timeout_seconds, headers=dict(pairs),
+                                 phase=phase, raw_headers=pairs)
 
     def import_browser_cookies(self, snapshot, *, generation):
         """Replace this jar from one complete, explicitly bound private snapshot.
