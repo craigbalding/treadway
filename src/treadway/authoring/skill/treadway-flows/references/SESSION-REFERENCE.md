@@ -204,3 +204,19 @@ scopes request IDs by CDP session, omits query strings/headers/bodies, and recor
 capture limits. It cannot recover traffic before attachment. Declared actor labels
 are caller-supplied provenance, not verified application identities.
 Use `RequestObserver` for bounded response-body evidence tied to an action.
+
+## Exact request bytes
+
+For an operator-edited request, Python `HttpSession.request_raw(path,
+method='POST', body=b'...', headers=[('Content-Type', 'application/json')])`
+sends the supplied bytes without JSON re-encoding. Header pairs preserve their
+order and repeated names. Explicit fields replace the session's default fields
+of that name; the cookie jar supplies cookies when no explicit Cookie is given.
+The same origin, proxy, deadline and observation-only rules apply. This method
+does not probe identity, renew a session, follow redirects or retry a request.
+
+`HttpObservation.request_headers` retains the outgoing header pairs, including
+cookies supplied by the session. Treat these as private evidence. An application
+adapter decides which identity check and volatile values are needed before
+preparing a normal step. Keep deliberate edits separate from that maintenance;
+inspect an incomplete observation before choosing any further execution.
