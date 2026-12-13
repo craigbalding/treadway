@@ -205,6 +205,38 @@ capture limits. It cannot recover traffic before attachment. Declared actor labe
 are caller-supplied provenance, not verified application identities.
 Use `RequestObserver` for bounded response-body evidence tied to an action.
 
+For an explicitly selected local page, `browser/traffic-observer.js` exports
+`TrafficObserver(session, {origin, context, record})`. It observes full HTTP
+request/response body content plus actual sent/received WebSocket frames using
+the existing CDP session. Call `await observer.start()` before browsing and
+`await observer.close()` when done. The record callback receives private
+exchange/message records; full capture is opt-in because it can contain session
+headers, credentials and application data. `context` carries declared user/tab
+labels; it does not verify a principal or prove UI action causality.
+
+The observer scopes HTTP and WebSocket origins, records message connection IDs,
+direction and browser timing, and retains binary message/body bytes as base64.
+It uses the SDK's 64 MiB per-body default. Explicit truncation, failed body
+retrieval, pending requests at shutdown and pre-attachment gaps remain visible.
+CDP supplies decoded response bodies and browser header fields, not wire
+compression or exact header whitespace. Multipart file bytes can be omitted by
+CDP. Other pages, workers and child targets need their own attachment; earlier
+connections/messages cannot be recovered. The current remote worker transport
+does not yet advertise full message observation and is refused explicitly.
+
+The same module has a foreground journal entry point:
+
+```sh
+node traffic-observer.js --config private-observer.json --output private-traffic.jsonl
+```
+
+The private configuration is
+`{"connection": <owned session connection>, "origin": "http://127.0.0.1:PORT", "context": {"user": "member", "tab": "owned-tab"}}`.
+Readiness is a small JSON stdout record. Captures are append-only JSONL with
+private file permissions. The caller owns this process and stops it with
+SIGTERM/SIGINT; the observer never stops the browser. No captured content or
+browser connection credentials appear in readiness or error output.
+
 ## Exact request bytes
 
 For an operator-edited request, Python `HttpSession.request_raw(path,
