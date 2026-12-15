@@ -566,8 +566,20 @@ test('records ' + mode + ' React controls, exact flows, frames and secret policy
   await outsideRecording.close();
   if (mode === 'remount') {
     assert.equal(await panel.evaluate(() => window.pickerCalls), 0);
-    assert.equal(fs.readdirSync(path.join(downloadRoot, 'Treadway', 'journeys')).length, 1,
-      'late outcomes replace the same saved recording');
+    const files = fs.readdirSync(path.join(downloadRoot, 'Treadway', 'journeys'));
+    const jsonName = started.contextFields.run + '.json';
+    const harName = started.contextFields.run + '.websockets.har';
+    assert.deepEqual(files.filter(name => name.endsWith('.json')), [jsonName],
+      'late outcomes replace exactly one journey JSON rather than creating duplicate snapshots');
+    assert.deepEqual(files.sort(), [jsonName, ...(files.includes(harName) ? [harName] : [])].sort(),
+      'only the journey JSON and its optional WebSocket HAR companion are saved');
+    if (files.includes(harName)) {
+      const saved = await readFile();
+      const har = JSON.parse(fs.readFileSync(path.join(downloadRoot, 'Treadway', 'journeys', harName), 'utf8'));
+      assert.equal(har.log._treadway.run, started.contextFields.run);
+      assert.deepEqual(har.log._treadway.events, saved.webSocketCapture.events,
+        'the companion HAR belongs to the exact saved recording');
+    }
     // After saving, extension reload must preserve the app's current document.
     const retained = context.pages().find(page => page.url().includes('/assistance-profile?new-document=1'));
     await retained.getByLabel('Email').fill('retained-human@example.test');

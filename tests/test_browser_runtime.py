@@ -83,7 +83,15 @@ def operation(connection, expression, *, timeout_ms=5000):
     let input=''; process.stdin.on('data', c=>input+=c);
     process.stdin.on('end', async()=>{
       const value=JSON.parse(input); const {connectSession}=require(value.library); let s;
-      try { s=await connectSession(value.connection,{commandTimeoutMs:value.timeoutMs}); console.log(JSON.stringify(await s.eval(value.expression))); }
+      try {
+        // Establish the session with its ordinary setup budget. A deliberately
+        // short lost-reply deadline belongs only to the requested operation;
+        // timing out domain/observer initialization never proves it dispatched.
+        s=await connectSession(value.connection,{commandTimeoutMs:5000});
+        const send=s.cdp.send.bind(s.cdp);
+        s.cdp.send=(method,params,options={})=>send(method,params,{timeoutMs:value.timeoutMs,...options});
+        console.log(JSON.stringify(await s.eval(value.expression)));
+      }
       finally { s?.close(); }
     });
     """

@@ -54,8 +54,15 @@
       } catch (error) { this.gap('child_target_capture_unavailable', { tabId: source.tabId, sessionId: source.sessionId || '', error: error.message }, run); }
     }
     attach(tab, late = false, recovering = false) {
-      if (!this.active || this.excluded.has(tab.id) || !/^https?:/.test(tab.pendingUrl || tab.url || '') || this.targets.has(tab.id)) return Promise.resolve();
-      if (this.attaching.has(tab.id)) return this.attaching.get(tab.id);
+      // pendingUrl describes the navigation Chrome intends to commit, not a
+      // currently attachable HTTP target. Its committed update will return.
+      if (!this.active || this.excluded.has(tab.id) || !/^https?:/.test(tab.url || '') || this.targets.has(tab.id)) return Promise.resolve();
+      if (this.attaching.has(tab.id)) {
+        // A committed/loading update can arrive while an earlier attempt is
+        // failing. Reconcile this observed update after that attempt finishes;
+        // do not lose it, and do not retry without a new browser event.
+        return this.attaching.get(tab.id).then(() => this.attach(tab, late, recovering));
+      }
       const run = this.run;
       const task = (async () => {
         const source = { tabId: tab.id };
@@ -72,8 +79,8 @@
             detail: 'The tab began opening before observation attached; earliest messages may be unavailable.' }, run);
         } catch (error) {
           if (this.run !== run) return;
-          this.excluded.add(tab.id);
-          this.gap('debugger_attach_failed', { tabId: tab.id, error: error.message });
+          this.gap('debugger_attach_failed', { tabId: tab.id, url: tab.url || '', pendingUrl: tab.pendingUrl || '',
+            tabStatus: tab.status || '', error: error.message });
           if (this.targets.has(tab.id)) {
             this.targets.delete(tab.id);
             await this.chrome.debugger.detach(source).catch(() => undefined);

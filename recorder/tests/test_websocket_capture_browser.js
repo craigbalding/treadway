@@ -87,9 +87,19 @@ test('real recorder retains full large text/binary messages, tabs and workers, e
   t.diagnostic('Large text and binary messages persisted in both directions.');
   const second = await context.newPage(); await second.goto(origin + '/second');
   const secondTab = await worker.evaluate(async url => (await chrome.tabs.query({})).find(tab => tab.url === url).id, origin + '/second');
-  await until(() => worker.evaluate(async tabId => {
-    try { await chrome.debugger.sendCommand({tabId}, 'Runtime.getIsolateId'); return true; } catch (_) { return false; }
-  }, secondTab), 'second tab observer attached');
+  try {
+    await until(() => worker.evaluate(async tabId => {
+      try { await chrome.debugger.sendCommand({tabId}, 'Runtime.getIsolateId'); return true; } catch (_) { return false; }
+    }, secondTab), 'second tab observer attached');
+  } catch (error) {
+    t.diagnostic(JSON.stringify(await worker.evaluate(async tabId => ({
+      tab: await chrome.tabs.get(tabId),
+      targets: [...websocketCapture.targets.keys()], attaching: [...websocketCapture.attaching.keys()],
+      excluded: [...websocketCapture.excluded], summary: await websocketCapture.summary(),
+      debuggerTargets: (await chrome.debugger.getTargets()).filter(target => target.tabId === tabId),
+    }), secondTab)));
+    throw error;
+  }
   await second.evaluate(async origin => {
     window.secondSocket = new WebSocket(origin.replace('http:', 'ws:') + '/second-socket');
     await new Promise(resolve => secondSocket.onopen = resolve); secondSocket.send('second-tab-value');

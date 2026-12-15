@@ -212,3 +212,49 @@ test('new HTTP tabs disclose their attachment window and failed attachment keeps
   assert.deepEqual(new Set(f.notices.map(gap => gap.reason)), new Set(['debugger_attach_failed', 'new_tab_attachment_window']));
   assert.equal((await f.capture.stop()).complete, false);
 });
+
+test('a pending HTTP navigation is attached after commit rather than excluding its about:blank target', async () => {
+  const f = fixture();
+  await f.capture.start('owned-run', startedAt, 'read');
+  f.chrome.tabs.onCreated.emit({ id: 8, url: 'about:blank', pendingUrl: 'https://other.example.test/', status: 'loading' });
+  await f.idle();
+  assert.equal(f.calls.filter(call => call[0] === 'attach' && call[1].tabId === 8).length, 0);
+  f.chrome.tabs.onUpdated.emit(8, { url: 'https://other.example.test/' },
+    { id: 8, url: 'https://other.example.test/', status: 'loading' });
+  await f.idle();
+  assert.equal(f.calls.filter(call => call[0] === 'attach' && call[1].tabId === 8).length, 1);
+  assert.equal(f.capture.targets.has(8), true);
+  assert.equal(f.capture.excluded.has(8), false);
+  assert.deepEqual(f.notices.map(gap => gap.reason), ['new_tab_attachment_window']);
+  await f.capture.stop();
+});
+
+test('navigation updates received during a failed attachment reconcile once without overriding Cancel exclusions', async () => {
+  const started = deferred(), release = deferred();
+  let attempts = 0;
+  const f = fixture({ attach: async source => {
+    if (source.tabId !== 8 || ++attempts !== 1) return;
+    started.resolve();
+    await release.promise;
+    throw new Error('Owned fixture target not ready during navigation');
+  } });
+  await f.capture.start('owned-run', startedAt, 'read');
+  f.chrome.tabs.onCreated.emit({ id: 8, url: 'https://other.example.test/', status: 'loading' });
+  await started.promise;
+  f.chrome.tabs.onUpdated.emit(8, { status: 'complete' }, { id: 8, url: 'https://other.example.test/', status: 'complete' });
+  release.resolve();
+  await f.idle();
+  assert.equal(attempts, 2);
+  assert.equal(f.capture.targets.has(8), true);
+  assert.equal(f.capture.excluded.has(8), false);
+  assert.equal(f.notices.filter(gap => gap.reason === 'debugger_attach_failed').length, 1);
+  await turn();
+  assert.equal(attempts, 2, 'No timer or automatic loop retries an unchanged target.');
+  f.chrome.debugger.onDetach.emit({ tabId: 8 }, 'canceled_by_user');
+  await f.idle();
+  f.chrome.tabs.onUpdated.emit(8, { status: 'complete' }, { id: 8, url: 'https://other.example.test/next', status: 'complete' });
+  await f.idle();
+  assert.equal(attempts, 2, 'An actual operator cancellation remains authoritative.');
+  assert.ok(f.store.runs.get('owned-run').excludedTabs.includes(8));
+  await f.capture.stop();
+});
