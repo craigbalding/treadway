@@ -88,9 +88,9 @@ test('real recorder retains full large text/binary messages, tabs and workers, e
   const second = await context.newPage(); await second.goto(origin + '/second');
   const secondTab = await worker.evaluate(async url => (await chrome.tabs.query({})).find(tab => tab.url === url).id, origin + '/second');
   try {
-    await until(() => worker.evaluate(async tabId => {
-      try { await chrome.debugger.sendCommand({tabId}, 'Runtime.getIsolateId'); return true; } catch (_) { return false; }
-    }, secondTab), 'second tab observer attached');
+    await until(() => worker.evaluate(tabId => websocketCapture.targets.has(tabId) &&
+      !websocketCapture.attaching.has(tabId) && !websocketCapture.initializing.has(tabId), secondTab),
+    'second tab observer configured');
   } catch (error) {
     t.diagnostic(JSON.stringify(await worker.evaluate(async tabId => ({
       tab: await chrome.tabs.get(tabId),
@@ -104,6 +104,11 @@ test('real recorder retains full large text/binary messages, tabs and workers, e
     window.secondSocket = new WebSocket(origin.replace('http:', 'ws:') + '/second-socket');
     await new Promise(resolve => secondSocket.onopen = resolve); secondSocket.send('second-tab-value');
   }, origin);
+  await until(() => panel.evaluate(async ({run, tabId}) => {
+    const events = (await TreadwayWebSocketStore.createStore().read(run)).events;
+    return ['Sent', 'Received'].every(direction => events.some(row => row.tabId === tabId &&
+      row.method === 'Network.webSocketFrame' + direction && row.params?.response?.payloadData === 'second-tab-value'));
+  }, {run, tabId: secondTab}), 'second tab sent and received payloads retained');
   await app.evaluate(() => new Promise(resolve => {window.fixtureWorker = new Worker('/worker.js');fixtureWorker.onmessage = () => resolve();}));
   await new Promise(resolve => setTimeout(resolve, 250));
   await app.evaluate(() => fixtureWorker.postMessage('worker-value'));
@@ -134,6 +139,8 @@ test('real recorder retains full large text/binary messages, tabs and workers, e
     assert.ok(frames.some(row => row.method.endsWith(direction) && row.params.response.payloadData === expectedText));
     assert.ok(frames.some(row => row.method.endsWith(direction) && row.params.response.opcode === 2 &&
       row.params.response.payloadData === binary.toString('base64')));
+    assert.ok(frames.some(row => row.tabId === secondTab && row.method === 'Network.webSocketFrame' + direction &&
+      row.params.response.payloadData === 'second-tab-value'), 'Export retains the exact second-tab ' + direction + ' message.');
   }
   assert.ok(captured.events.some(row => row.method === 'Network.webSocketHandshakeResponseReceived' && row.params.response.status === 101));
   assert.ok(captured.events.some(row => row.method === 'Network.webSocketWillSendHandshakeRequest' && Object.entries(row.params.request.headers).some(([name,value]) => name.toLowerCase() === 'cookie' && value.includes('OwnedSession=' + apiKey))));
@@ -149,10 +156,13 @@ test('real recorder retains full large text/binary messages, tabs and workers, e
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal((await summary()).eventCount, count);
   const ownedTabs = await worker.evaluate(async () => (await chrome.debugger.getTargets()).filter(target => target.type === 'page' && target.url.startsWith('http://127.0.0.1:')));
-  const stillOwned = await worker.evaluate(async targets => Promise.all(targets.map(async ({tabId}) => {
-    try { await chrome.debugger.sendCommand({tabId}, 'Runtime.getIsolateId'); return true; } catch (_) { return false; }
+  assert.ok(ownedTabs.some(target => target.tabId === secondTab), 'The second tab remains available for detachment verification.');
+  const detached = await worker.evaluate(async targets => Promise.all(targets.map(async ({tabId}) => {
+    try { await chrome.debugger.sendCommand({tabId}, 'Network.enable'); return {tabId, accepted: true}; }
+    catch (error) { return {tabId, accepted: false, error: error.message}; }
   })), ownedTabs);
-  assert.ok(stillOwned.every(value => !value), 'Stop detached the recorder observers.');
+  assert.ok(detached.every(value => !value.accepted && /not\s*attached/i.test(value.error)),
+    'Stop must reject a supported command specifically because the observer is detached: ' + JSON.stringify(detached));
   const devtools = await context.newPage();
   await devtools.goto('devtools://devtools/bundled/inspector.html', {waitUntil: 'domcontentloaded'});
   const imported = await devtools.evaluate(async raw => {
