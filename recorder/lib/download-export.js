@@ -8,10 +8,12 @@
     const downloads = options.downloads || root.chrome.downloads;
     const urls = options.urls || root.URL;
     const BlobClass = options.BlobClass || root.Blob;
-    const url = urls.createObjectURL(new BlobClass([text], { type: 'application/json' }));
+    const extension = options.extension === 'websockets.har' ? 'websockets.har' : 'json';
+    // Chrome otherwise replaces the requested .har suffix with .json.
+    const url = urls.createObjectURL(new BlobClass([text], { type: extension === 'json' ? 'application/json' : 'application/octet-stream' }));
     try {
       const area = options.area === 'assistance' ? 'assistance' : 'journeys';
-      const id = await downloads.download({ url, filename: 'Treadway/' + area + '/' + run + '.json',
+      const id = await downloads.download({ url, filename: 'Treadway/' + area + '/' + run + '.' + extension,
         saveAs: false, conflictAction: 'overwrite' });
       return await new Promise((resolve, reject) => {
         let settled = false;

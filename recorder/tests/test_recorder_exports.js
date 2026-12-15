@@ -37,6 +37,17 @@ test('completion before listener registration remains observable', async () => {
   assert.equal(f.listeners.size, 0);
 });
 
+test('HAR export keeps the requested suffix instead of a JSON MIME rename', async () => {
+  const f = fixture('complete');
+  let mime;
+  class CaptureBlob extends Blob {
+    constructor(parts, options) { super(parts, options); mime = options.type; }
+  }
+  await save('{}', 'run-test', {...f.options, extension: 'websockets.har', BlobClass: CaptureBlob});
+  assert.equal(f.calls[0].filename, 'Treadway/journeys/run-test.websockets.har');
+  assert.equal(mime, 'application/octet-stream');
+});
+
 test('interrupted or uncertain exports fail without retrying or acknowledging success', async () => {
   const f = fixture();
   const operation = save('{}', 'run-test', f.options);

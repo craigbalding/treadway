@@ -15,7 +15,7 @@ function createHarness(options = {}) {
   const external = { context: null };
   const scheduled = new Map();
   const alarmEvent = event();
-  const local = { settings: { safeyoloKey: 'fixture-key', ttlMinutes: 20, ...options.settings }, ...options.local };
+  const local = { settings: { safeyoloKey: 'fixture-key', ttlMinutes: 20, captureWebSockets: false, ...options.settings }, ...options.local };
   const apiContext = () => typeof external.context === 'string' ? Object.fromEntries(
     external.context.split(';').map(part => part.split('='))) : external.context;
   const webRequest = Object.fromEntries(['onBeforeRequest', 'onHeadersReceived', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred'].map((key) => [key, event()]));
@@ -42,6 +42,7 @@ function createHarness(options = {}) {
           if (options.frameMessage) return options.frameMessage(message);
           return { flushed: true, failures: [] };
         } },
+      ...(options.debugger ? {debugger: options.debugger} : {}),
       runtime: { id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', getManifest: () => ({ version: '0.1.5' }),
         ...(options.nativeMessage ? { sendNativeMessage: options.nativeMessage } : {}),
         sendMessage: async (message) => { notices.push(message); }, onMessage: { addListener(fn) { listener = fn; } } },
@@ -58,7 +59,12 @@ function createHarness(options = {}) {
       },
     },
   });
-  context.importScripts = (...files) => files.forEach((file) => vm.runInContext(fs.readFileSync(path.join(recorder, file), 'utf8'), context, { filename: file }));
+  context.importScripts = (...files) => files.forEach((file) => {
+    vm.runInContext(fs.readFileSync(path.join(recorder, file), 'utf8'), context, { filename: file });
+    if (file === 'lib/websocket-store.js' && options.websocketStore) {
+      context.TreadwayWebSocketStore.createStore = () => options.websocketStore;
+    }
+  });
   vm.runInContext(fs.readFileSync(path.join(recorder, 'background.js'), 'utf8'), context, { filename: 'background.js' });
   if (options.infer) context.TreadwayInference.infer = options.infer;
   const sender = { tab: { id: 7 }, frameId: 0, documentId: 'doc-a' };

@@ -207,7 +207,7 @@ do not automatically resume an old request or carry forward target authorisation
 Keep the journal, handoff manifest, persona revision bindings, expected outcomes and available exact SafeYolo captures
 together privately. Use each observed `safeyoloRequestId` to retrieve its FlowStore
 record; a Chrome request ID or nearby timestamp is not an exact join. Verify body
-retention rather than assuming an ID proves complete evidence. Standalone journals have browser events and passive request metadata, but no SafeYolo FlowStore bodies; preserve that limitation explicitly.
+retention rather than assuming an ID proves complete evidence. Standalone journals have browser events and passive HTTP request metadata, but no SafeYolo FlowStore HTTP bodies; preserve that limitation explicitly. WebSocket capture is separate: the JSON's `webSocketCapture.events` and companion `<run>.websockets.har` retain full unmodified CDP observations, including payloads and handshake headers. The typed-secret setting does not redact network payloads. Keep both exports privately, inspect capture gaps, and distinguish decoded browser messages from TLS wire data. A message on an unknown pre-existing connection remains useful raw evidence; do not invent its URL, handshake or application outcome.
 
 Hand the bundle to a flow-authoring agent with the intended actor, demonstrated
 result and unresolved steps. Prefer HTTP operations for repeatable application

@@ -2,11 +2,12 @@
 importScripts('lib/fields.js', 'lib/personas.js', 'lib/persona-manager.js', 'lib/persona-work.js', 'lib/jev.js', 'lib/test-context.js', 'lib/safeyolo.js', 'lib/network.js', 'lib/credentials.js', 'lib/assistance.js', 'lib/journal-stream.js');
 importScripts('lib/schema-validator.js', 'lib/inference.js');
 importScripts('lib/network-activity.js');
+importScripts('lib/websocket-store.js', 'lib/websocket-capture.js');
 const Context = globalThis.TreadwayTestContext;
 const Jev = globalThis.TreadwayJev;
 const Fields = globalThis.TreadwayFields;
 const Network = globalThis.TreadwayNetwork;
-const DEFAULT_SETTINGS = { safeyoloKey: '', safeyoloMode: 'auto', jevKey: '', ttlMinutes: 20, recordSecrets: true,
+const DEFAULT_SETTINGS = { safeyoloKey: '', safeyoloMode: 'auto', jevKey: '', ttlMinutes: 20, recordSecrets: true, captureWebSockets: true,
   llmProvider: 'openai', llmModel: 'gpt-6-luna', llmKey: '', llmBaseURL: '', llmTimeoutMs: 30000 };
 const RENEW_ALARM = 'treadway-context-renew';
 const PREPARATION_ALARM = 'treadway-preparation-renew';
@@ -24,6 +25,20 @@ let personaWorkQueue = Promise.resolve();
 // Passive tab activity stays independent of recording and its journal queue.
 // After worker suspension an existing document has partial observation coverage.
 const tabActivities = new Map();
+const websocketStore = TreadwayWebSocketStore.createStore();
+const websocketCapture = new TreadwayWebSocketCapture.WebSocketCapture({ store: websocketStore,
+  onGap: async gap => {
+    await updateJourneys(state => {
+      const journey = journalFor(state, gap.run);
+      if (journey) appendEvent(journey, { type: 'websocket_capture_gap', ...gap });
+    });
+    notifyPanel({ level: 'warning', text: 'WebSocket capture gap: ' + gap.reason.replaceAll('_', ' ') });
+  } });
+const websocketRecovery = chrome.storage.session.get('journey').then(async ({ journey }) => {
+  if (journey?.contextStatus === 'active' && journey.webSocketCapture?.enabled) {
+    await websocketCapture.start(journey.contextFields.run, journey.startedAt, journey.currentStepId, { recovering: true });
+  }
+}).catch(error => notifyPanel({ level: 'error', text: 'WebSocket observation could not resume: ' + error.message }));
 function activityForTab(tabId) {
   if (!tabActivities.has(tabId)) tabActivities.set(tabId, {
     network: TreadwayNetworkActivity.createNetworkActivity(), generation: 0, navigationObserved: false });
@@ -90,6 +105,7 @@ function updateJourneys(change) {
     const state = { journey: stored.journey || null, finished: stored.finished || null, requests: stored.requests || {}, journalArchive: stored.journalArchive || [], journalEvictions: stored.journalEvictions || [] };
     const previous = state.finished;
     const result = await change(state);
+    if (state.journey) websocketCapture.stepId = state.journey.currentStepId;
     if (previous && previous !== state.finished) {
       const outcome = previous.lastSavedRevision === previous.revision ? 'saved' : 'discarded';
       const retained = TreadwayJournalStream.retain(state.journalArchive, forExport(state, previous), outcome);
@@ -273,6 +289,7 @@ async function schedulePreparationRenewal() {
 
 function startJourney({ persona, journeyName }) {
   return transition(async () => {
+    await websocketRecovery;
     persona = TreadwayPersonas.parsePersonas(JSON.stringify({ personas: [persona] }))[0];
     const settings = await readSettings();
     assertNoConfiguredKeys(persona, settings);
@@ -296,6 +313,7 @@ function startJourney({ persona, journeyName }) {
         inputSignature: TreadwayPersonaManager.inputSignature(persona), profile: TreadwayPersonaManager.semanticContext(persona) }],
       startedAt: startedAt.toISOString(), contextStatus: 'declaring', currentStepId: 'step-0',
       nextStep: 0, revision: 0, recordSecrets: settings.recordSecrets, events: [],
+      webSocketCapture: { enabled: settings.captureWebSockets !== false, status: 'not_started', eventCount: 0, messageCount: 0, gapCount: 0 },
     };
     // An uncertain declaration is recoverable with Stop; a second Start never
     // silently overwrites it or retries a potentially applied declaration.
@@ -316,6 +334,11 @@ function startJourney({ persona, journeyName }) {
       });
       throw error;
     }
+    if (journey.webSocketCapture.enabled) {
+      await websocketCapture.start(context.fields.run, journey.startedAt, journey.currentStepId);
+      const summary = await websocketCapture.summary();
+      await updateJourneys(state => { state.journey.webSocketCapture = summary; });
+    }
     await broadcastRecording(true, journey.recordSecrets);
     await scheduleRenewal();
     return (await chrome.storage.session.get('journey')).journey;
@@ -331,6 +354,7 @@ function stopJourney() {
     pageRead(fillInProgress.tabId, 'cancel-fill').catch(() => undefined);
   }
   return transition(async () => {
+    await websocketRecovery;
     if (chrome.alarms) await chrome.alarms.clear(RENEW_ALARM);
     const settings = await readSettings();
     await updateJourneys((state) => {
@@ -338,6 +362,10 @@ function stopJourney() {
       state.journey.contextStatus = 'stopping';
       state.journey.captureStoppedAt = new Date().toISOString();
     });
+    const stoppingJourney = (await chrome.storage.session.get('journey')).journey;
+    const websocketSummary = websocketCapture.run === stoppingJourney.contextFields.run && stoppingJourney.webSocketCapture?.enabled ?
+      await websocketCapture.stop() : null;
+    if (websocketSummary) await updateJourneys(state => { state.journey.webSocketCapture = websocketSummary; });
     const drains = await broadcastRecording(false, settings.recordSecrets);
     let clearError = null;
     let clearSkipped = null;
@@ -840,7 +868,17 @@ const handlers = {
     state.requests = state.requests || {};
     const journey = state.journey || state.finished;
     const page = [...(journey?.events || [])].reverse().find(event => event.contentVersion);
-    return { journey: forExport(state, state.journey), finished: forExport(state, state.finished), preparation: state.preparation || null, liveStream: state.liveStream || null, fillBusy: Boolean(fillInProgress || completionInProgress),
+    let websocketSummary = null;
+    if (journey?.webSocketCapture?.enabled) {
+      websocketSummary = websocketCapture.run === journey.contextFields.run ? await websocketCapture.summary() :
+        await websocketStore.summary(journey.contextFields.run).catch(() => null);
+    }
+    const exported = record => {
+      const value = forExport(state, record);
+      if (value && record.webSocketCapture?.enabled) value.webSocketCapture = TreadwayWebSocketStore.mergeSummary(record, websocketSummary);
+      return value;
+    };
+    return { journey: exported(state.journey), finished: exported(state.finished), preparation: state.preparation || null, liveStream: state.liveStream || null, fillBusy: Boolean(fillInProgress || completionInProgress),
       runtime: { version: chrome.runtime.getManifest().version, ready: true, contentVersion: page?.contentVersion || null,
         contentReady: page ? page.contentVersion === chrome.runtime.getManifest().version : null },
       pendingRequests: journey ? pendingRequests(state, journey.contextFields.run).length : 0 };

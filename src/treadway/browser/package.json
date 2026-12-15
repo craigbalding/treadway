@@ -4,7 +4,7 @@
   "private": true,
   "dependencies": {
     "proxy-from-env": "2.1.0",
-    "ws": "8.22.1"
+    "ws": "8.23.2"
   },
   "engines": {
     "node": ">=22"
