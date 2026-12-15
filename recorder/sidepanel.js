@@ -12,6 +12,7 @@
   let storageMode = 'downloads';
   let status = { journey: null, finished: null };
   let saveQueue = Promise.resolve();
+  const websocketStore = TreadwayWebSocketStore.createStore();
   let saving = false;
   let renewing = false;
   let filling = false;
@@ -72,7 +73,7 @@
           'Page working · ' + (count ? count + ' request' + (count === 1 ? '' : 's') + ' in flight' : value.domSettled ? 'waiting for network quiet' : 'DOM changing') :
           value.reason === 'select_application_tab' ? 'Select the application tab to watch page activity' : 'Page activity unavailable';
       line.dataset.state = value.phase === 'quiet' ? 'quiet' : ['busy', 'loading'].includes(value.phase) ? 'busy' : 'unknown';
-      line.title = 'Observed HTTP activity in this tab (500ms quiet) and the main document DOM (150ms settled). Not confirmation of application success or future inactivity. WebSocket messages are not observed; open streaming HTTP requests may remain busy. Earlier requests are unknown if observation began after navigation.';
+      line.title = 'Observed HTTP activity in this tab (500ms quiet) and the main document DOM (150ms settled). Not confirmation of application success or future inactivity. WebSocket messages do not affect this HTTP/DOM quiet indicator; recording captures them separately. Open streaming HTTP requests may remain busy. Earlier requests are unknown if observation began after navigation.';
       activityCheckedAt = Date.now();
     } catch (_) {
       $('page-activity').textContent = 'Page activity unavailable';
@@ -307,6 +308,18 @@
     saveQueue = operation.catch(() => undefined);
     return operation;
   }
+  async function writeCaptureFile(text, run, extension = 'json') {
+    if (storageMode === 'downloads') {
+      return (await TreadwayDownloadExport.save(text, run, { extension })).filename;
+    }
+    const directory = await folderWithPermission();
+    const journeys = await directory.getDirectoryHandle('journeys', { create: true });
+    const handle = await journeys.getFileHandle(run + '.' + extension, { create: true });
+    const writable = await handle.createWritable();
+    await writable.write(text);
+    await writable.close();
+    return directory.name + '/journeys/' + run + '.' + extension;
+  }
   async function writeJourneyFile(record) {
     if (!record) throw new Error('No stopped journey to save');
     saving = true;
@@ -316,24 +329,26 @@
       // overwrite its newer file with an old snapshot retained by a caller.
       if (!latest.finished || latest.finished.contextFields.run !== record.contextFields.run) return;
       record = latest.finished;
-      const name = record.contextFields.run + '.json';
-      const text = JSON.stringify(Object.assign({ format: 'treadway-journey-events/2' }, record), null, 2) + '\n';
-      let destination;
-      if (storageMode === 'downloads') {
-        const download = await TreadwayDownloadExport.save(text, record.contextFields.run);
-        destination = download.filename;
-        $('storage-status').textContent = 'Last saved: ' + destination;
-      } else {
-        const directory = await folderWithPermission();
-        const journeys = await directory.getDirectoryHandle('journeys', { create: true });
-        const handle = await journeys.getFileHandle(name, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(text);
-        await writable.close();
-        destination = directory.name + '/journeys/' + name;
+      let sockets = null;
+      if (record.webSocketCapture?.enabled && record.webSocketCapture.status !== 'not_started') {
+        sockets = await websocketStore.read(record.contextFields.run);
+        if (!sockets) throw new Error('WebSocket capture could not be read; stopped recording retained for Save again.');
+        sockets = TreadwayWebSocketStore.mergeSummary(record, sockets);
+        // Metadata has already passed through the journal scrub. Raw payloads
+        // are attached afterwards, without any filtering or transformation.
+        record = { ...record, webSocketCapture: sockets };
       }
+      const text = JSON.stringify(Object.assign({ format: 'treadway-journey-events/2' }, record), null, 2) + '\n';
+      const destination = await writeCaptureFile(text, record.contextFields.run);
+      let harDestination;
+      if (sockets && (sockets.events.length || sockets.gaps.length || sockets.storageFailures?.length)) {
+        const har = TreadwayWebSocketHAR.serialize(sockets.events, { ...sockets, version: chrome.runtime.getManifest().version,
+          gaps: [...sockets.gaps, ...(sockets.storageFailures || [])] });
+        harDestination = await writeCaptureFile(JSON.stringify(har, null, 2) + '\n', record.contextFields.run, 'websockets.har');
+      }
+      $('storage-status').textContent = 'Last saved: ' + destination + (harDestination ? ' + WebSocket HAR' : '');
       const result = await ask({ kind: 'saved', run: record.contextFields.run, revision: record.revision });
-      say('Saved ' + record.events.length + ' events to ' + destination);
+      say('Saved ' + record.events.length + ' events to ' + destination + (harDestination ? ' and ' + harDestination : ''));
       if (result.pendingRequests) say(result.pendingRequests + ' request(s) still pending; this snapshot will update while the panel is open.');
     } finally { saving = false; }
   }
@@ -360,6 +375,7 @@
     $('llm-key').value = settings.llmKey || '';
     $('llm-timeout-seconds').value = (settings.llmTimeoutMs || 60000) / 1000;
     $('record-secrets').checked = settings.recordSecrets !== false;
+    $('capture-websockets').checked = settings.captureWebSockets !== false;
     if (!settings.safeyoloKey) $('settings-section').open = true;
   }
 
@@ -376,6 +392,7 @@
       llmProvider: $('llm-provider').value, llmModel: $('llm-model').value, llmKey: $('llm-key').value.trim(),
       llmBaseURL: $('llm-base-url').value.trim(), llmTimeoutMs: Number($('llm-timeout-seconds').value) * 1000,
       recordSecrets: $('record-secrets').checked,
+      captureWebSockets: $('capture-websockets').checked,
     };
     if (settings.llmKey) {
       if (!globalThis.TreadwayInference) throw new Error('Inference configuration is unavailable. Reload the recorder.');
@@ -464,6 +481,15 @@
     appliedRefreshRevision = revision;
     status = latest;
     recordingStateKnown = true;
+    const sockets = (status.journey || status.finished)?.webSocketCapture;
+    const socketLine = $('websocket-status');
+    socketLine.hidden = !sockets?.enabled;
+    if (sockets?.enabled) {
+      const gaps = sockets.gapCount ?? sockets.gaps?.length ?? 0;
+      socketLine.textContent = 'WebSockets: ' + (sockets.messageCount || 0) + ' messages · ' +
+        (sockets.connectionCount || 0) + ' connections' + (gaps ? ' · ' + gaps + ' capture gap(s)' : '');
+      socketLine.dataset.state = gaps ? 'error' : 'active';
+    }
     const running = Boolean(status.journey);
     const line = $('status');
     if (running) {

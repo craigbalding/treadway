@@ -85,3 +85,4 @@ legend { padding: 0 4px; font-weight: 600; }
 #naming-status[data-state="error"] { color: var(--error); }
 #page-activity[data-state="quiet"] { color: var(--ok); }
 #page-activity[data-state="busy"] { color: var(--warning); }
+#websocket-status[data-state="error"] { color: var(--warning); }

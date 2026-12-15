@@ -15,13 +15,15 @@ drive. The packaged example personas are local demonstration fixtures, not
 registration-ready identities. Install the `skills/treadway-recorder` directory
 in your agent's skill directory, or have the agent read it from this checkout.
 
-The recorder observes request metadata and SafeYolo response IDs passively. It
-adds no application request headers and copies no request/response bodies into
-the journal. Bodies remain in SafeYolo's FlowStore.
+The recorder observes HTTP request metadata and SafeYolo response IDs passively.
+HTTP bodies remain in SafeYolo's FlowStore. During a journey it also records full
+WebSocket observations, including unmodified messages and handshake headers,
+and saves them with the journey and a companion Chrome HAR. Those exports can
+contain credentials and personal data. It adds no application request headers.
 
 ## Install and configure
 
-Use Chrome/Chromium 116+. SafeYolo is optional; standalone recording, personas and assisted filling use the same controls. In `chrome://extensions`,
+Use Chrome/Chromium 125+ (needed for observing related frame/worker sessions). SafeYolo is optional; standalone recording, personas and assisted filling use the same controls. In `chrome://extensions`,
 enable Developer mode and **Load unpacked** this `recorder` directory. Open the
 side panel using its toolbar icon. Reload the extension after updates; reload
 application tabs so the new content scripts attach.
@@ -124,8 +126,8 @@ Use the intended test profile. Fill all acts only in the active tab's top frame.
    (500 ms without observed pending HTTP requests) and the filler's existing DOM
    settle check (150 ms). Loading/working changes to quiet, and later requests or
    DOM changes can make it busy again. Quiet is not an application success check
-   or a promise that a future timer will do nothing. WebSocket message activity
-   is not observed; an open streaming HTTP response can remain busy. If the
+   or a promise that a future timer will do nothing. WebSocket messages are
+   recorded separately and do not affect this HTTP/DOM quiet hint; an open streaming HTTP response can remain busy. If the
    worker started watching after navigation, earlier requests are unknown and
    the hint stays qualified. Failed/stale observations show unavailable rather
    than retaining an old quiet indication. The hint makes no application calls
@@ -532,6 +534,46 @@ may have no journal join; record that limitation in the conversion evidence.
 `networkCapture.complete` describes only tracked network outcomes. It does not
 certify complete browser coverage, successful content drains, complete stored
 bodies, a correct account, or successful application persistence.
+
+## WebSocket capture
+
+**Record full WebSocket data during journeys** is on by default in Settings.
+Start attaches Chrome's network observer to HTTP/HTTPS tabs and their related
+frame/worker sessions. Chrome shows its debugging indicator. The small
+**WebSockets** line counts observed connections, messages and capture gaps.
+Cancelling Chrome's debugging indicator stops observation for that tab until
+the next recording; it does not silently reattach. Normal tab closure ends that
+tab's observation. Stop drains accepted events and detaches the observers;
+application sockets remain open.
+
+Every observed `Network.webSocket*` event is retained with its complete,
+unmodified CDP parameters and run/tab/session attribution. Text stays text;
+CDP's binary base64 stays base64. URLs, headers and payloads are not masked,
+filtered, sampled or truncated. The typed-password/one-time-code setting applies
+to form events, not network payloads. CDP supplies decoded browser messages,
+not TLS bytes or wire fragmentation; data from before attachment cannot be
+reconstructed. New-tab/worker attachment windows, unknown connection metadata,
+unexpected detachment and storage failures are explicit capture gaps.
+
+Raw events append to this extension profile's IndexedDB, rather than rewriting
+the session journal for each message. The `unlimitedStorage` permission removes
+the browser storage quota/eviction limit; physical disk and browser limits still
+apply. A storage failure is shown immediately and the journey keeps recording.
+Saved raw data remains in the profile until its extension storage is cleared.
+
+Stop and save writes:
+
+- `<run>.json`, including full raw events under `webSocketCapture.events`.
+- `<run>.websockets.har` when WebSocket data or gaps exist. This is a
+  **WebSocket-only** HAR, using Chrome's `_webSocketMessages`. Full raw events
+  also remain under `log._treadway.events`. Messages whose connection URL was
+  not observed remain there with explicit unrepresented-event references;
+  no URL or successful handshake is invented.
+
+Both files must finish writing before the panel acknowledges Saved. If a save
+fails, the stopped journey remains available for **Save again**. Live journal
+readers receive lightweight recording metadata; they do not carry the full
+WebSocket payload store.
 
 ## Validation
 
