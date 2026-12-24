@@ -24,6 +24,10 @@ from .limits import DEFAULT_RESPONSE_BODY_BYTES, MAX_REQUEST_TIMEOUT_SECONDS
 
 _read_only = ContextVar('treadway_http_observation_only', default=False)
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"})
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class HttpFailure(RuntimeError):
@@ -129,7 +133,7 @@ class HeaderPairs:
         return iter(self.pairs)
 
 
-def deadline_client(jar, deadline, *, raw_headers=None):
+def deadline_client(jar, deadline, *, raw_headers=None, default_user_agent=DEFAULT_USER_AGENT):
     def connection(connection_type, host, **kwargs):
         client = connection_type(host, **kwargs)
         client.response_class = lambda *args, **options: DeadlineResponse(*args, deadline=deadline, **options)
@@ -156,7 +160,9 @@ def deadline_client(jar, deadline, *, raw_headers=None):
             return self.do_open(lambda host, **options: connection(HTTPSConnection, host, **options), request,
                                 context=self._context)
 
-    return build_opener(Plain(), Secure(), NoRedirect(), HTTPCookieProcessor(jar))
+    opener = build_opener(Plain(), Secure(), NoRedirect(), HTTPCookieProcessor(jar))
+    opener.addheaders = [("User-Agent", default_user_agent)] if default_user_agent else []
+    return opener
 
 
 @dataclass(frozen=True)
@@ -197,17 +203,22 @@ class HttpSession:
         finally:
             _read_only.reset(token)
 
-    def __init__(self, *, actor, origin, credential_headers=None, max_body_bytes=DEFAULT_RESPONSE_BODY_BYTES):
+    def __init__(self, *, actor, origin, credential_headers=None, max_body_bytes=DEFAULT_RESPONSE_BODY_BYTES,
+                 user_agent=DEFAULT_USER_AGENT):
         parsed = urlsplit(origin)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password
                 or parsed.path or parsed.query or parsed.fragment or not actor or type(max_body_bytes) is not int or max_body_bytes <= 0):
             raise ValueError("explicit_actor_origin_required")
+        if user_agent is not None and (not isinstance(user_agent, str)
+                                       or any(ord(c) < 32 or ord(c) == 127 for c in user_agent)):
+            raise ValueError("invalid_header")
         self.actor, self.origin = actor, origin
         self.session_id = uuid.uuid4().hex
         self._credentials = credential_headers
         self._jar = CookieJar()
         self._lock = Lock()
         self.max_body_bytes = max_body_bytes
+        self.user_agent = user_agent
 
     @contextmanager
     def _lease(self):
@@ -265,7 +276,8 @@ class HttpSession:
                 prepared.setdefault("Content-Type", "application/json")
             request = Request(url, data=data, headers=prepared, method=method)
             deadline = time.monotonic()+timeout_seconds
-            client = deadline_client(self._jar, deadline, raw_headers=raw_headers)
+            client = deadline_client(self._jar, deadline, raw_headers=raw_headers,
+                                     default_user_agent=self.user_agent)
         except HttpFailure:
             raise
         except Exception as error:

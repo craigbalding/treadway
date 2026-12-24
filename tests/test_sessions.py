@@ -276,3 +276,53 @@ def test_additional_methods_keep_origin_deadline_and_body_limits(app):
     assert not calls
     response = session.request("/method", method="TRACE")
     assert not response.complete and len(response.body) == 10
+
+
+def test_default_user_agent_avoids_python_urllib_and_respects_overrides():
+    from treadway.sessions import DEFAULT_USER_AGENT
+
+    seen = []
+
+    class UAHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get_all("User-Agent")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), UAHandler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        session = HttpSession(actor="visitor", origin=origin)
+        default_obs = session.request("/default")
+        override_obs = session.request("/override", headers={"user-agent": "CustomProbe/1.0"})
+        raw_obs = session.request_raw("/raw-default")
+        raw_override = session.request_raw("/raw-override", headers=[("User-Agent", "RawProbe/2.0")])
+        suppressed = HttpSession(actor="visitor", origin=origin, user_agent=None)
+        suppressed.request("/none")
+
+        assert seen == [
+            ("/default", [DEFAULT_USER_AGENT]),
+            ("/override", ["CustomProbe/1.0"]),
+            ("/raw-default", [DEFAULT_USER_AGENT]),
+            ("/raw-override", ["RawProbe/2.0"]),
+            ("/none", None),
+        ]
+        assert not any("Python-urllib" in (ua or "") for _, uas in seen for ua in (uas or []))
+        assert dict((k.lower(), v) for k, v in default_obs.request_headers)["user-agent"] == DEFAULT_USER_AGENT
+        assert dict((k.lower(), v) for k, v in override_obs.request_headers)["user-agent"] == "CustomProbe/1.0"
+        assert dict((k.lower(), v) for k, v in raw_obs.request_headers)["user-agent"] == DEFAULT_USER_AGENT
+        assert dict((k.lower(), v) for k, v in raw_override.request_headers)["user-agent"] == "RawProbe/2.0"
+
+        with pytest.raises(ValueError, match="invalid_header"):
+            HttpSession(actor="visitor", origin=origin, user_agent="Bad\r\nHeader: 1")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
