@@ -26,7 +26,12 @@ VALID_PREDICATE_KINDS = frozenset({
 })
 
 _HTML_RE = re.compile(r'^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)', re.IGNORECASE)
-_NOISE_JSON_KEYS = frozenset({'timestamp', 'ts', 'requestId', 'request_id', 'now', 'serverTime', 'date'})
+_NOISE_JSON_KEYS = frozenset({
+    'timestamp', 'ts', 'requestId', 'request_id', 'now', 'serverTime', 'date',
+    'eventId', 'event_id', 'receivedAt', 'received_at', 'traceId', 'trace_id',
+})
+_OPAQUE_ACK_KEYS = frozenset({'ok', 'status', 'accepted', 'queued', 'message'}) | _NOISE_JSON_KEYS
+_DENY_STATUS_VALUES = frozenset({'error', 'denied', 'forbidden', 'unauthorized', 'failed', 'fail'})
 
 
 def _extract_obs(obs: Any) -> tuple[int, dict[str, str], list[tuple[str, str]], str]:
@@ -161,13 +166,26 @@ def fingerprint_response(obs: Any) -> ResponseFingerprint:
         family = 'redirect'
     elif ok_json and isinstance(jdoc, dict):
         top_keys = tuple(sorted(str(k) for k in jdoc.keys()))
-        if 'data' in jdoc and ('errors' in jdoc or powered.lower().startswith('hf-apollo') or len(jdoc) == 1):
+        jkeys = set(jdoc.keys())
+        if 'data' in jdoc and (
+            isinstance(jdoc.get('errors'), list)
+            or (jkeys <= {'data', 'extensions'} and isinstance(jdoc.get('data'), (dict, type(None))))
+        ):
             family = 'graphql'
         elif 'success' in jdoc and isinstance(jdoc.get('success'), bool):
             family = 'success_flag'
-        elif 'problem+json' in ct or ({'type', 'title'} <= set(jdoc.keys())):
+        elif 'code' in jdoc and isinstance(jdoc.get('code'), int) and any(k in jdoc for k in ('msg', 'message', 'data', 'error')):
+            family = 'code_envelope'
+        elif 'status' in jdoc and isinstance(jdoc.get('status'), str) and jdoc['status'].strip().lower() in _DENY_STATUS_VALUES:
+            family = 'status_flag'
+        elif 'problem+json' in ct or ({'type', 'title'} <= jkeys):
             family = 'rfc7807'
-        elif set(jdoc.keys()) <= {'ok', 'status'} and len(body_text.strip()) <= 32:
+        elif (
+            jkeys
+            and jkeys <= _OPAQUE_ACK_KEYS
+            and any(k in jkeys for k in ('ok', 'status', 'accepted', 'queued'))
+            and len(body_text.strip()) <= 256
+        ):
             family = 'opaque_ack'
         else:
             family = 'rest_json'
@@ -192,8 +210,12 @@ def fingerprint_response(obs: Any) -> ResponseFingerprint:
 
 
 def fingerprints_compatible(base: ResponseFingerprint, observed: ResponseFingerprint) -> bool:
-    """Return False when passive clues indicate a distinct mounted mini-app / dialect."""
-    if base.powered_by != observed.powered_by:
+    """Return False when passive clues indicate a distinct mounted mini-app / dialect.
+
+    Works even when reverse proxies strip ``X-Powered-By`` / ``Server`` headers by
+    comparing response representation, redirect behavior, and JSON envelope family.
+    """
+    if (base.powered_by or observed.powered_by) and base.powered_by != observed.powered_by:
         return False
     # HTML vs non-HTML layer shift is always incompatible
     if base.is_html != observed.is_html and not (observed.envelope_family == 'redirect' or base.envelope_family == 'redirect'):
@@ -201,8 +223,8 @@ def fingerprints_compatible(base: ResponseFingerprint, observed: ResponseFingerp
     # Redirect on unauth vs REST JSON 401 is a dialect shift
     if (base.envelope_family == 'redirect') != (observed.envelope_family == 'redirect'):
         return False
-    # Distinct structured JSON envelope dialects (e.g. rest_json vs success_flag vs graphql)
-    structured = {'graphql', 'success_flag', 'rfc7807', 'rest_json', 'opaque_ack'}
+    # Distinct structured JSON envelope dialects (e.g. rest_json vs success_flag vs graphql vs code_envelope)
+    structured = {'graphql', 'success_flag', 'code_envelope', 'status_flag', 'rfc7807', 'rest_json', 'opaque_ack'}
     if base.envelope_family in structured and observed.envelope_family in structured:
         if base.envelope_family != observed.envelope_family:
             return False
@@ -466,11 +488,34 @@ def infer_route_signal(
         if fp_deny is not None and fp_deny.redirect_prefix:
             deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
+    elif fp_ref.envelope_family == 'code_envelope' or (fp_deny and fp_deny.envelope_family == 'code_envelope'):
+        ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
+        ok_code = ja.get('code') if (ok_a and isinstance(ja, dict) and isinstance(ja.get('code'), int)) else 0
+        allowed_m = SignalMatcher(all_of=(
+            SignalPredicate('status', {'min': 200, 'max': 299}),
+            SignalPredicate('json_ptr', {'pointer': '/code', 'op': 'equals', 'value': ok_code}),
+        ))
+        deny_any = [SignalPredicate('status', {'in': [401, 403]})]
+        ok_d, jd = _try_parse_json(_extract_obs(denied_obs)[3]) if denied_obs is not None else (False, None)
+        if ok_d and isinstance(jd, dict) and isinstance(jd.get('code'), int) and jd.get('code') != ok_code:
+            deny_any.insert(0, SignalPredicate('json_ptr', {'pointer': '/code', 'op': 'equals', 'value': jd['code']}))
+        denied_m = SignalMatcher(any_of=tuple(deny_any))
+    elif fp_ref.envelope_family == 'status_flag' or (fp_deny and fp_deny.envelope_family == 'status_flag'):
+        ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
+        ok_st = ja.get('status') if (ok_a and isinstance(ja, dict) and isinstance(ja.get('status'), str)) else 'ok'
+        allowed_m = SignalMatcher(all_of=(
+            SignalPredicate('status', {'min': 200, 'max': 299}),
+            SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': ok_st}),
+        ))
+        deny_any = [SignalPredicate('status', {'in': [401, 403]})]
+        for dv in ('error', 'denied', 'forbidden', 'unauthorized', 'failed'):
+            deny_any.append(SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': dv}))
+        denied_m = SignalMatcher(any_of=tuple(deny_any))
     elif opaque_constant:
         allowed_m = SignalMatcher(all_of=(SignalPredicate('opaque_constant'),))
         denied_m = SignalMatcher(any_of=(SignalPredicate('status', {'in': [401, 403]}),))
     else:
-        # Standard REST / soft-redirect hybrid
+        # Standard REST / soft-redirect / 200-HTML-login-page hybrid
         allow_preds = [SignalPredicate('status', {'min': 200, 'max': 299})]
         if layer == 'server_api':
             allow_preds.append(SignalPredicate('content_type', {'not_prefix': 'text/html'}))
@@ -478,6 +523,8 @@ def infer_route_signal(
         deny_any = [SignalPredicate('status', {'in': [401, 403]})]
         if fp_deny is not None and fp_deny.redirect_prefix:
             deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
+        if layer == 'server_api' and fp_deny is not None and fp_deny.is_html and 200 <= fp_deny.status <= 299:
+            deny_any.append(SignalPredicate('content_type', {'prefix': 'text/html'}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
 
     return RouteSignal(
