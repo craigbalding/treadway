@@ -94,6 +94,49 @@ def _ref(step: str, session: HttpSession, method: str, path: str, obs: HttpObser
     )
 
 
+_DEFAULT_CSRF_COOKIE_NAMES: tuple[str, ...] = (
+    'hf_csrf', 'XSRF-TOKEN', 'xsrf-token', 'csrftoken', 'csrf_token', '_csrf',
+)
+
+
+def _merge_headers_ci(base: Mapping[str, str] | None, extra: Mapping[str, str]) -> dict[str, str]:
+    out = dict(base or {})
+    present = {k.lower() for k in out}
+    for k, v in extra.items():
+        if k.lower() not in present and v is not None:
+            out[k] = v
+    return out
+
+
+def _mutation_headers(
+    session: HttpSession,
+    headers: Mapping[str, str] | None,
+    *,
+    auto_csrf: bool = True,
+    send_origin: bool = True,
+    csrf_cookie_names: tuple[str, ...] = _DEFAULT_CSRF_COOKIE_NAMES,
+    csrf_header_name: str = 'X-CSRF-Token',
+    bearer_token: str | None = None,
+) -> dict[str, str] | None:
+    """Attach Origin, double-submit CSRF token from session cookies, and optional Bearer auth."""
+    extra: dict[str, str] = {}
+    if send_origin and session.origin:
+        extra['Origin'] = session.origin.rstrip('/')
+    if auto_csrf:
+        cookies = session.export_cookies()
+        by_lower = {str(c.get('name') or '').lower(): str(c.get('value') or '') for c in cookies}
+        for cname in csrf_cookie_names:
+            val = by_lower.get(cname.lower())
+            if val:
+                extra[csrf_header_name] = val
+                break
+    if bearer_token:
+        extra['Authorization'] = f'Bearer {bearer_token}'
+    if not extra:
+        return dict(headers) if headers else None
+    return _merge_headers_ci(headers, extra)
+
+
 def _evidence_ids(refs: list[FlowObservationRef]) -> tuple[str, ...]:
     return tuple(r.request_id for r in refs if r.request_id)
 
@@ -108,9 +151,15 @@ def run_mutation_canary(
     original_value_getter: Any,
     mutate_method: str = 'PATCH',
     headers: Mapping[str, str] | None = None,
+    auto_csrf: bool = True,
+    send_origin: bool = True,
+    csrf_header_name: str = 'X-CSRF-Token',
 ) -> VerificationFlowResult:
     """Safely edit a harmless own-user field, verify immediate readback, and restore it."""
     hdrs = dict(headers) if headers else None
+    mut_hdrs = _mutation_headers(
+        session, hdrs, auto_csrf=auto_csrf, send_origin=send_origin, csrf_header_name=csrf_header_name,
+    )
     refs: list[FlowObservationRef] = []
 
     obs_before = session.request(read_path, method='GET', headers=hdrs)
@@ -126,7 +175,7 @@ def run_mutation_canary(
         )
 
     orig_val = original_value_getter(obs_before.json())
-    obs_mut = session.request(mutate_path, method=mutate_method, body={field_name: canary_value}, headers=hdrs)
+    obs_mut = session.request(mutate_path, method=mutate_method, body={field_name: canary_value}, headers=mut_hdrs)
     refs.append(_ref('mutate', session, mutate_method, mutate_path, obs_mut))
 
     obs_after = session.request(read_path, method='GET', headers=hdrs)
@@ -135,7 +184,7 @@ def run_mutation_canary(
     diffs = diff_json_observations(obs_before, obs_after)
 
     # Always restore original value cleanly
-    obs_rev = session.request(mutate_path, method=mutate_method, body={field_name: orig_val}, headers=hdrs)
+    obs_rev = session.request(mutate_path, method=mutate_method, body={field_name: orig_val}, headers=mut_hdrs)
     refs.append(_ref('restore', session, mutate_method, mutate_path, obs_rev))
     obs_ver = session.request(read_path, method='GET', headers=hdrs)
     refs.append(_ref('verify_restored', session, 'GET', read_path, obs_ver))
@@ -326,26 +375,38 @@ def run_session_revocation_flow(
     *,
     protected_path: str,
     logout_path: str,
-    primary_cookie_name: str,
     allowed_signal: SignalMatcher,
     denied_signal: SignalMatcher,
+    primary_cookie_name: str | None = None,
+    bearer_token: str | None = None,
+    refresh_token: str | None = None,
+    refresh_path: str | None = None,
+    refresh_body_key: str = 'refresh_token',
     session_check_path: str | None = None,
     logout_method: str = 'POST',
     logout_body: Any = None,
     headers: Mapping[str, str] | None = None,
+    auto_csrf: bool = True,
+    send_origin: bool = True,
 ) -> VerificationFlowResult:
-    """Verify server-side session revocation isolating primary token from cache cookies.
+    """Verify server-side session revocation for Cookie OR Bearer + Refresh-Token sessions.
 
-    Replays ``primary_cookie_name`` ALONE against ``protected_path`` after logout
-    (eliminating signed client-cache cookie confounds by construction), and also
-    checks ``full_jar`` against ``session_check_path`` when supplied so bounded
-    client-cache windows are reported separately instead of masquerading as
-    server-side revocation failure.
+    - **Cookie mode** (``primary_cookie_name``): replays ``primary_cookie_name`` ALONE
+      against ``protected_path`` after logout (eliminating signed client-cache cookie
+      confounds by construction) and checks ``full_jar`` separately when supplied.
+    - **Bearer + Refresh mode** (``bearer_token``): replays the access token ALONE
+      against ``protected_path`` AND (when ``refresh_token`` + ``refresh_path`` are
+      supplied) replays the refresh token independently so refresh-token survival is
+      caught cleanly.
+    - Automatically attaches ``Origin`` and double-submit CSRF headers on ``logout_path``.
     """
-    hdrs = dict(headers) if headers else None
+    if not primary_cookie_name and not bearer_token:
+        raise ValueError('Either primary_cookie_name or bearer_token must be supplied.')
+
+    read_hdrs = _merge_headers_ci(headers, {'Authorization': f'Bearer {bearer_token}'}) if bearer_token else (dict(headers) if headers else None)
     refs: list[FlowObservationRef] = []
 
-    obs_pre = session.request(protected_path, method='GET', headers=hdrs)
+    obs_pre = session.request(protected_path, method='GET', headers=read_hdrs)
     refs.append(_ref('baseline', session, 'GET', protected_path, obs_pre))
     if not allowed_signal.matches(obs_pre):
         return VerificationFlowResult(
@@ -356,17 +417,67 @@ def run_session_revocation_flow(
             details={'pre_logout_status': obs_pre.status},
         )
 
+    eff_logout_body = dict(logout_body) if isinstance(logout_body, Mapping) else ({} if logout_body is None else logout_body)
+    if refresh_token and isinstance(eff_logout_body, dict) and refresh_body_key not in eff_logout_body:
+        eff_logout_body[refresh_body_key] = refresh_token
+
+    logout_hdrs = _mutation_headers(
+        session, headers, auto_csrf=auto_csrf, send_origin=send_origin, bearer_token=bearer_token,
+    )
+
+    if bearer_token:
+        obs_out = session.request(logout_path, method=logout_method, body=eff_logout_body, headers=logout_hdrs)
+        refs.append(_ref('logout', session, logout_method, logout_path, obs_out))
+
+        # 1. Replay access token ALONE
+        tok_replay = HttpSession(actor=f'{session.actor}:bearer_only', origin=session.origin, user_agent=session.user_agent)
+        obs_tok = tok_replay.request(protected_path, method='GET', headers=read_hdrs)
+        refs.append(_ref('replay_bearer_token', tok_replay, 'GET', protected_path, obs_tok))
+
+        access_survived = allowed_signal.matches(obs_tok)
+        access_revoked = denied_signal.matches(obs_tok)
+
+        # 2. Replay refresh token ALONE (if provided)
+        refresh_survived: bool | None = None
+        if refresh_token and refresh_path:
+            ref_replay = HttpSession(actor=f'{session.actor}:refresh_only', origin=session.origin, user_agent=session.user_agent)
+            ref_hdrs = _mutation_headers(ref_replay, headers, auto_csrf=False, send_origin=send_origin)
+            obs_ref = ref_replay.request(refresh_path, method='POST', body={refresh_body_key: refresh_token}, headers=ref_hdrs)
+            refs.append(_ref('replay_refresh_token', ref_replay, 'POST', refresh_path, obs_ref))
+            refresh_survived = (200 <= obs_ref.status <= 299) and ('access_token' in obs_ref.body.decode('utf-8', 'replace'))
+
+        if access_survived or (refresh_survived is True):
+            outcome = 'survived'
+        elif access_revoked and (refresh_survived is None or refresh_survived is False):
+            outcome = 'revoked'
+        else:
+            outcome = 'inconclusive'
+
+        return VerificationFlowResult(
+            flow_type='session_revocation',
+            outcome=outcome,
+            observations=tuple(refs),
+            evidence_refs=_evidence_ids(refs),
+            details={
+                'auth_mode': 'bearer',
+                'access_token_post_logout_status': obs_tok.status,
+                'access_token_survived': access_survived,
+                'refresh_token_survived': refresh_survived,
+            },
+        )
+
+    # Cookie mode
     pre_cookies = session.export_cookies()
     primary_only_cookies = [c for c in pre_cookies if c.get('name') == primary_cookie_name]
     cache_cookie_names = [c.get('name') for c in pre_cookies if c.get('name') != primary_cookie_name]
 
-    obs_out = session.request(logout_path, method=logout_method, body=logout_body if logout_body is not None else {}, headers=hdrs)
+    obs_out = session.request(logout_path, method=logout_method, body=eff_logout_body, headers=logout_hdrs)
     refs.append(_ref('logout', session, logout_method, logout_path, obs_out))
 
     # Replay primary token ALONE (no cache cookies!)
     tok_replay = HttpSession(actor=f'{session.actor}:token_only', origin=session.origin, user_agent=session.user_agent)
     tok_replay.import_cookies(primary_only_cookies)
-    obs_tok = tok_replay.request(protected_path, method='GET', headers=hdrs)
+    obs_tok = tok_replay.request(protected_path, method='GET', headers=read_hdrs)
     refs.append(_ref('replay_primary_token', tok_replay, 'GET', protected_path, obs_tok))
 
     if allowed_signal.matches(obs_tok):
@@ -380,7 +491,7 @@ def run_session_revocation_flow(
     if session_check_path and cache_cookie_names:
         full_replay = HttpSession(actor=f'{session.actor}:full_jar', origin=session.origin, user_agent=session.user_agent)
         full_replay.import_cookies(pre_cookies)
-        obs_cache = full_replay.request(session_check_path, method='GET', headers=hdrs)
+        obs_cache = full_replay.request(session_check_path, method='GET', headers=read_hdrs)
         refs.append(_ref('replay_full_jar_cache_check', full_replay, 'GET', session_check_path, obs_cache))
         cache_replay_accepted = allowed_signal.matches(obs_cache)
 
@@ -390,6 +501,7 @@ def run_session_revocation_flow(
         observations=tuple(refs),
         evidence_refs=_evidence_ids(refs),
         details={
+            'auth_mode': 'cookie',
             'primary_cookie': primary_cookie_name,
             'other_cookies': cache_cookie_names,
             'primary_token_post_logout_status': obs_tok.status,

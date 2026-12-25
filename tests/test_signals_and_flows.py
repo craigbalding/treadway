@@ -279,3 +279,104 @@ def test_mutation_canary_cross_object_state_change_and_session_revocation():
             primary_cookie_name='sid', allowed_signal=rest_allow, denied_signal=rest_deny,
         )
         assert rev_v.outcome == 'survived'
+
+
+def test_auto_csrf_origin_and_bearer_refresh_revocation():
+    """Verify Treadway attaches Origin + double-submit CSRF cookie and supports Bearer+refresh revocation."""
+    state = {'name': 'Bob', 'revoked_access': False, 'revoked_refresh': False}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code, doc, extra=None):
+            raw = json.dumps(doc).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            for k, v in (extra or ()):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _cookies(self):
+            out = {}
+            for p in (self.headers.get('Cookie') or '').split(';'):
+                if '=' in p:
+                    k, v = p.split('=', 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+        def do_GET(self):
+            auth = self.headers.get('Authorization') or ''
+            if self.path == '/profile':
+                return self._json(200, {'profile': {'display_name': state['name']}})
+            if self.path == '/protected':
+                if auth == 'Bearer acc_1' and not state['revoked_access']:
+                    return self._json(200, {'ok': True})
+                return self._json(401, {'error': 'unauth'})
+            self._json(404, {})
+
+        def do_PATCH(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            if not self.headers.get('Origin') or self.headers.get('X-CSRF-Token') != self._cookies().get('XSRF-TOKEN'):
+                return self._json(403, {'error': 'csrf'})
+            state['name'] = body['display_name']
+            return self._json(200, {'profile': {'display_name': state['name']}})
+
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            if self.path == '/login':
+                return self._json(200, {'ok': True}, extra=[('Set-Cookie', 'XSRF-TOKEN=tok123; Path=/')])
+            if self.path == '/logout':
+                state['revoked_access'] = True
+                if body.get('revoke_refresh', False):
+                    state['revoked_refresh'] = True
+                return self._json(200, {'status': 'out'})
+            if self.path == '/refresh':
+                if body.get('refresh_token') == 'ref_1' and not state['revoked_refresh']:
+                    return self._json(200, {'access_token': 'acc_2'})
+                return self._json(401, {'error': 'revoked'})
+            self._json(404, {})
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    origin = f'http://127.0.0.1:{srv.server_address[1]}'
+    try:
+        s = HttpSession(actor='u1', origin=origin)
+        assert s.request('/login', method='POST', body={}).status == 200
+        # Missing CSRF rejected with 403
+        assert s.request('/profile', method='PATCH', body={'display_name': 'Fail'}).status == 403
+        # Treadway canary succeeds automatically via XSRF-TOKEN cookie -> X-CSRF-Token + Origin
+        c = run_mutation_canary(
+            s, read_path='/profile', mutate_path='/profile',
+            field_name='display_name', canary_value='Bob2',
+            original_value_getter=lambda j: j['profile']['display_name'],
+        )
+        assert c.outcome == 'state_changed' and c.reverted is True
+
+        # Bearer revoked, refresh survives -> 'survived'!
+        allow = SignalMatcher(all_of=(SignalPredicate('status', {'min': 200, 'max': 299}),))
+        deny = SignalMatcher(any_of=(SignalPredicate('status', {'in': [401, 403]}),))
+        r1 = run_session_revocation_flow(
+            s, protected_path='/protected', logout_path='/logout',
+            bearer_token='acc_1', refresh_token='ref_1', refresh_path='/refresh',
+            allowed_signal=allow, denied_signal=deny,
+        )
+        assert r1.outcome == 'survived' and r1.details['access_token_survived'] is False and r1.details['refresh_token_survived'] is True
+
+        # Both revoked -> 'revoked'!
+        state['revoked_access'] = False
+        r2 = run_session_revocation_flow(
+            s, protected_path='/protected', logout_path='/logout',
+            bearer_token='acc_1', refresh_token='ref_1', refresh_path='/refresh',
+            logout_body={'revoke_refresh': True},
+            allowed_signal=allow, denied_signal=deny,
+        )
+        assert r2.outcome == 'revoked' and r2.details['refresh_token_survived'] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
