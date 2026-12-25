@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from treadway.openapi import malformed_value_for_param, parse_openapi
+from treadway.openapi import malformed_value_for_param, mutate_value_minimally, parse_openapi
 from treadway.signals import fingerprint_response, fingerprints_compatible, infer_route_signal
 
 
@@ -111,3 +111,100 @@ def test_signals_handle_headerless_drift_and_ugly_real_world_dialects():
     )
     assert h_sig.allowed.matches({'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"rows":[]}'})
     assert h_sig.denied.matches({'status': 200, 'headers': {'content-type': 'text/html'}, 'body': '<html><title>Sign in</title></html>'})
+
+
+def test_smart_canary_ranking_parameterized_user_paths_and_minimal_mutation():
+    spec = {
+        'openapi': '3.0.3',
+        'info': {'title': 'Complex App', 'version': '2.0'},
+        'paths': {
+            '/api/v1/users/{user_id}': {
+                'get': {'parameters': [{'name': 'user_id', 'in': 'path', 'schema': {'type': 'integer'}}], 'responses': {'200': {'content': {'application/json': {'schema': {
+                    'type': 'object', 'properties': {'bio': {'type': 'string'}, 'username': {'type': 'string'}},
+                }}}}}},
+                'patch': {
+                    'parameters': [{'name': 'user_id', 'in': 'path', 'schema': {'type': 'integer'}}],
+                    'requestBody': {'content': {'application/json': {'schema': {
+                        'type': 'object',
+                        'properties': {
+                            'password': {'type': 'string'},
+                            'webhook_url': {'type': 'string'},
+                            'username': {'type': 'string'},
+                            'bio': {'type': 'string', 'maxLength': 20, 'pattern': '^[A-Za-z ]+$'},
+                        },
+                    }}}},
+                    'responses': {'200': {'description': 'ok'}},
+                },
+            },
+            '/api/v1/settings/preferences': {
+                'get': {'responses': {'200': {'content': {'application/json': {'schema': {
+                    'type': 'object', 'properties': {'display_name': {'type': 'string', 'maxLength': 15}},
+                }}}}}},
+                'post': {
+                    'requestBody': {'content': {'application/json': {'schema': {
+                        'type': 'object',
+                        'properties': {'display_name': {'type': 'string', 'maxLength': 15}, 'iban': {'type': 'string'}},
+                    }}}},
+                    'responses': {'200': {'description': 'ok'}},
+                },
+            },
+        },
+    }
+    cat = parse_openapi(spec)
+    names = [(c.mutate_path, c.field_name, c.actor_id_param) for c in cat.canary_candidates]
+    # Sensitive fields (password, webhook_url) completely excluded!
+    assert all(f not in {'password', 'webhook_url'} for _, f, _ in names)
+    # Parameterless display_name ranked ahead of constrained iban/username
+    assert cat.canary_candidates[0].field_name == 'display_name'
+    assert cat.canary_candidates[0].mutate_path == '/api/v1/settings/preferences'
+    # Parameterized /api/v1/users/{user_id} bio candidate found & bindable!
+    user_bio = next(c for c in cat.canary_candidates if c.field_name == 'bio')
+    assert user_bio.actor_id_param == 'user_id'
+    bound = user_bio.bind_actor_id(1042)
+    assert bound.read_path == '/api/v1/users/1042' and bound.mutate_path == '/api/v1/users/1042'
+    assert bound.actor_id_param is None
+
+    # Minimal format-preserving mutations
+    assert mutate_value_minimally('4102') == '4103'
+    assert mutate_value_minimally('4109') == '4100'
+    assert mutate_value_minimally('Martha', max_length=15) == 'Martha.'
+    # Respects strict ^[A-Za-z ]+$ regex (rejects '.', swaps last letter in place!)
+    m_alpha = mutate_value_minimally('Martha', max_length=20, pattern=r'^[A-Za-z ]+$')
+    assert m_alpha == 'Marthb' and len(m_alpha) == 6
+    # Respects tight maxLength cap (cannot grow length!)
+    m_cap = mutate_value_minimally('Exact10Len', max_length=10)
+    assert len(m_cap) <= 10 and m_cap != 'Exact10Len'
+    assert mutate_value_minimally(True) is False
+
+
+def test_signals_response_code_envelope_static_asset_and_rsc_stream():
+    from treadway.signals import fingerprint_response, infer_route_signal
+
+    ok_obs = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"merchantId":"m1","responseCode":0,"responseText":"Approved"}',
+    }
+    deny_obs = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"merchantId":"m1","responseCode":15,"responseText":"Unauthorized"}',
+    }
+    sig = infer_route_signal('/rpc/v1', allowed_obs=ok_obs, denied_obs=deny_obs)
+    assert sig.fingerprint.envelope_family == 'code_envelope'
+    assert sig.allowed.matches(ok_obs)
+    assert not sig.allowed.matches(deny_obs)
+    assert sig.denied.matches(deny_obs)
+
+    js_sig = infer_route_signal(
+        '/static/app.js',
+        allowed_obs={'status': 200, 'headers': {'content-type': 'application/javascript'}, 'body': 'var x=1;'},
+    )
+    assert js_sig.fingerprint.envelope_family == 'static_asset'
+    assert js_sig.layer == 'static_asset'
+
+    rsc_fp = fingerprint_response({'status': 200, 'headers': {'content-type': 'text/x-component'}, 'body': '0:[]'})
+    assert rsc_fp.envelope_family == 'rsc_stream'
+    rsc_sig = infer_route_signal('/app', allowed_obs={'status': 200, 'headers': {'content-type': 'text/x-component'}, 'body': '0:[]'})
+    assert rsc_sig.layer == 'frontend_html'
+

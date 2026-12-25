@@ -147,15 +147,23 @@ def run_mutation_canary(
     read_path: str,
     mutate_path: str,
     field_name: str,
-    canary_value: str,
     original_value_getter: Any,
+    canary_value: Any = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
     mutate_method: str = 'PATCH',
     headers: Mapping[str, str] | None = None,
     auto_csrf: bool = True,
     send_origin: bool = True,
     csrf_header_name: str = 'X-CSRF-Token',
 ) -> VerificationFlowResult:
-    """Safely edit a harmless own-user field, verify immediate readback, and restore it."""
+    """Safely edit a harmless own-user field, verify immediate readback, and restore it.
+
+    When ``canary_value`` is ``None``, automatically derives a minimal,
+    format-preserving mutation via ``openapi.mutate_value_minimally``.
+    """
+    from .openapi import mutate_value_minimally
+
     hdrs = dict(headers) if headers else None
     mut_hdrs = _mutation_headers(
         session, hdrs, auto_csrf=auto_csrf, send_origin=send_origin, csrf_header_name=csrf_header_name,
@@ -175,7 +183,12 @@ def run_mutation_canary(
         )
 
     orig_val = original_value_getter(obs_before.json())
-    obs_mut = session.request(mutate_path, method=mutate_method, body={field_name: canary_value}, headers=mut_hdrs)
+    eff_canary = (
+        canary_value
+        if canary_value is not None
+        else mutate_value_minimally(orig_val, max_length=max_length, pattern=pattern)
+    )
+    obs_mut = session.request(mutate_path, method=mutate_method, body={field_name: eff_canary}, headers=mut_hdrs)
     refs.append(_ref('mutate', session, mutate_method, mutate_path, obs_mut))
 
     obs_after = session.request(read_path, method='GET', headers=hdrs)
@@ -201,6 +214,8 @@ def run_mutation_canary(
             'mutate_status': obs_mut.status,
             'mutate_fingerprint': fingerprint_response(obs_mut).to_dict(),
             'readback_immediate': changed,
+            'original_value': orig_val,
+            'canary_value': eff_canary,
         },
     )
 

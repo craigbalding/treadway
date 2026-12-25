@@ -32,6 +32,36 @@ _NOISE_JSON_KEYS = frozenset({
 })
 _OPAQUE_ACK_KEYS = frozenset({'ok', 'status', 'accepted', 'queued', 'message'}) | _NOISE_JSON_KEYS
 _DENY_STATUS_VALUES = frozenset({'error', 'denied', 'forbidden', 'unauthorized', 'failed', 'fail'})
+_CODE_ENVELOPE_KEYS = ('code', 'responseCode', 'errorCode', 'resultCode')
+_CODE_COMPANION_KEYS = frozenset({'msg', 'message', 'responseText', 'statusText', 'error', 'data'})
+_STATIC_EXACT_CTS = frozenset({
+    'application/javascript',
+    'text/javascript',
+    'application/x-javascript',
+    'text/css',
+    'application/octet-stream',
+    'binary/octet-stream',
+    'application/wasm',
+    'application/font-woff',
+    'application/font-woff2',
+    'httpd/unix-directory',
+})
+_STATIC_PREFIX_CTS = ('image/', 'font/', 'audio/', 'video/')
+
+
+def _is_static_asset_ct(ct: str) -> bool:
+    if not ct:
+        return False
+    return ct in _STATIC_EXACT_CTS or any(ct.startswith(p) for p in _STATIC_PREFIX_CTS)
+
+
+def _find_code_envelope_key(jdoc: Mapping[str, Any]) -> str | None:
+    for ck in _CODE_ENVELOPE_KEYS:
+        val = jdoc.get(ck)
+        if isinstance(val, int) and not isinstance(val, bool):
+            if any(comp in jdoc for comp in _CODE_COMPANION_KEYS):
+                return ck
+    return None
 
 
 def _extract_obs(obs: Any) -> tuple[int, dict[str, str], list[tuple[str, str]], str]:
@@ -174,7 +204,7 @@ def fingerprint_response(obs: Any) -> ResponseFingerprint:
             family = 'graphql'
         elif 'success' in jdoc and isinstance(jdoc.get('success'), bool):
             family = 'success_flag'
-        elif 'code' in jdoc and isinstance(jdoc.get('code'), int) and any(k in jdoc for k in ('msg', 'message', 'data', 'error')):
+        elif _find_code_envelope_key(jdoc) is not None:
             family = 'code_envelope'
         elif 'status' in jdoc and isinstance(jdoc.get('status'), str) and jdoc['status'].strip().lower() in _DENY_STATUS_VALUES:
             family = 'status_flag'
@@ -192,6 +222,10 @@ def fingerprint_response(obs: Any) -> ResponseFingerprint:
     elif ok_json and isinstance(jdoc, list):
         top_keys = ('<list>',)
         family = 'rest_json'
+    elif ct == 'text/x-component':
+        family = 'rsc_stream'
+    elif _is_static_asset_ct(ct):
+        family = 'static_asset'
     elif is_html:
         family = 'html_page'
     else:
@@ -439,7 +473,12 @@ def infer_route_signal(
 
     # Determine layer
     all_fps = [fp for fp in (fp_allow, fp_deny) if fp is not None]
-    layer = 'frontend_html' if (all_fps and all(fp.is_html for fp in all_fps)) else 'server_api'
+    if all_fps and all(fp.envelope_family == 'static_asset' for fp in all_fps):
+        layer = 'static_asset'
+    elif all_fps and all(fp.is_html or fp.envelope_family == 'rsc_stream' for fp in all_fps):
+        layer = 'frontend_html'
+    else:
+        layer = 'server_api'
 
     # Detect opaque constant 2xx ack (e.g. webhook returning identical 200 {"ok":true})
     opaque_constant = False
@@ -490,15 +529,20 @@ def infer_route_signal(
         denied_m = SignalMatcher(any_of=tuple(deny_any))
     elif fp_ref.envelope_family == 'code_envelope' or (fp_deny and fp_deny.envelope_family == 'code_envelope'):
         ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
-        ok_code = ja.get('code') if (ok_a and isinstance(ja, dict) and isinstance(ja.get('code'), int)) else 0
+        ok_d, jd = _try_parse_json(_extract_obs(denied_obs)[3]) if denied_obs is not None else (False, None)
+        code_key = (
+            (_find_code_envelope_key(ja) if (ok_a and isinstance(ja, dict)) else None)
+            or (_find_code_envelope_key(jd) if (ok_d and isinstance(jd, dict)) else None)
+            or 'code'
+        )
+        ok_code = ja.get(code_key) if (ok_a and isinstance(ja, dict) and isinstance(ja.get(code_key), int)) else 0
         allowed_m = SignalMatcher(all_of=(
             SignalPredicate('status', {'min': 200, 'max': 299}),
-            SignalPredicate('json_ptr', {'pointer': '/code', 'op': 'equals', 'value': ok_code}),
+            SignalPredicate('json_ptr', {'pointer': f'/{code_key}', 'op': 'equals', 'value': ok_code}),
         ))
         deny_any = [SignalPredicate('status', {'in': [401, 403]})]
-        ok_d, jd = _try_parse_json(_extract_obs(denied_obs)[3]) if denied_obs is not None else (False, None)
-        if ok_d and isinstance(jd, dict) and isinstance(jd.get('code'), int) and jd.get('code') != ok_code:
-            deny_any.insert(0, SignalPredicate('json_ptr', {'pointer': '/code', 'op': 'equals', 'value': jd['code']}))
+        if ok_d and isinstance(jd, dict) and isinstance(jd.get(code_key), int) and jd.get(code_key) != ok_code:
+            deny_any.insert(0, SignalPredicate('json_ptr', {'pointer': f'/{code_key}', 'op': 'equals', 'value': jd[code_key]}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
     elif fp_ref.envelope_family == 'status_flag' or (fp_deny and fp_deny.envelope_family == 'status_flag'):
         ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
