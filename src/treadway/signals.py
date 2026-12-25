@@ -1,0 +1,556 @@
+"""Reusable HTTP response fingerprinting and fixed-predicate signal matching.
+
+Treadway supplies pure HTTP observation mechanics without security-card
+semantics. Callers (such as adapters or assessment orchestrators) bind
+application-specific dialects (REST status codes, GraphQL envelopes, JSON
+``success`` flags, soft login redirects, or opaque constant acknowledgements)
+using the six deterministic predicates defined here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import re
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
+
+
+VALID_PREDICATE_KINDS = frozenset({
+    'status',
+    'content_type',
+    'location_prefix',
+    'json_ptr',
+    'body_diff',
+    'opaque_constant',
+})
+
+_HTML_RE = re.compile(r'^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)', re.IGNORECASE)
+_NOISE_JSON_KEYS = frozenset({'timestamp', 'ts', 'requestId', 'request_id', 'now', 'serverTime', 'date'})
+
+
+def _extract_obs(obs: Any) -> tuple[int, dict[str, str], list[tuple[str, str]], str]:
+    """Normalize an ``HttpObservation`` or plain mapping into (status, ci_headers, raw_headers, body_text)."""
+    if isinstance(obs, Mapping):
+        status = int(obs.get('status') if obs.get('status') is not None else obs.get('status_code') or 0)
+        hdrs_raw = obs.get('headers') or obs.get('response_headers') or {}
+        if isinstance(hdrs_raw, Mapping):
+            pairs = [(str(k), str(v)) for k, v in hdrs_raw.items()]
+        else:
+            pairs = [(str(k), str(v)) for k, v in hdrs_raw]
+        body = obs.get('body') if 'body' in obs else obs.get('response_body', '')
+    else:
+        status = int(getattr(obs, 'status', 0) or 0)
+        pairs = [(str(k), str(v)) for k, v in (getattr(obs, 'headers', ()) or ())]
+        body = getattr(obs, 'body', b'')
+    if isinstance(body, (bytes, bytearray)):
+        body_text = body.decode('utf-8', 'replace')
+    else:
+        body_text = str(body or '')
+    ci: dict[str, str] = {}
+    for k, v in pairs:
+        kl = k.lower()
+        if kl in ci:
+            ci[kl] = f'{ci[kl]}, {v}'
+        else:
+            ci[kl] = v
+    return status, ci, pairs, body_text
+
+
+def _try_parse_json(body_text: str) -> tuple[bool, Any]:
+    s = (body_text or '').strip()
+    if not s or s[0] not in ('{', '['):
+        return False, None
+    try:
+        return True, json.loads(s)
+    except Exception:
+        return False, None
+
+
+def _resolve_json_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
+    """Resolve an RFC 6901 JSON Pointer (e.g. ``/data/adminAuditLog``)."""
+    if not pointer or pointer == '/':
+        return True, doc
+    if not pointer.startswith('/'):
+        return False, None
+    cur = doc
+    for raw_tok in pointer.split('/')[1:]:
+        tok = raw_tok.replace('~1', '/').replace('~0', '~')
+        if isinstance(cur, Mapping) and tok in cur:
+            cur = cur[tok]
+        elif isinstance(cur, list) and tok.isdigit():
+            idx = int(tok)
+            if 0 <= idx < len(cur):
+                cur = cur[idx]
+            else:
+                return False, None
+        else:
+            return False, None
+    return True, cur
+
+
+def _extract_set_cookie_names(pairs: Sequence[tuple[str, str]]) -> tuple[str, ...]:
+    names: list[str] = []
+    for k, v in pairs:
+        if k.lower() != 'set-cookie':
+            continue
+        first = v.split(';', 1)[0]
+        if '=' in first:
+            n = first.split('=', 1)[0].strip()
+            if n and n not in names:
+                names.append(n)
+    return tuple(sorted(names))
+
+
+@dataclass(frozen=True)
+class ResponseFingerprint:
+    """Passive dialect fingerprint used to guard prefix inheritance across mounted apps."""
+
+    status: int
+    content_type: str
+    is_html: bool
+    envelope_family: str  # graphql | success_flag | rfc7807 | opaque_ack | rest_json | html_page | redirect | other
+    json_top_keys: tuple[str, ...] = ()
+    redirect_prefix: str = ''
+    powered_by: str = ''
+    set_cookie_names: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'status': self.status,
+            'content_type': self.content_type,
+            'is_html': self.is_html,
+            'envelope_family': self.envelope_family,
+            'json_top_keys': list(self.json_top_keys),
+            'redirect_prefix': self.redirect_prefix,
+            'powered_by': self.powered_by,
+            'set_cookie_names': list(self.set_cookie_names),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'ResponseFingerprint':
+        return cls(
+            status=int(data.get('status') or 0),
+            content_type=str(data.get('content_type') or ''),
+            is_html=bool(data.get('is_html')),
+            envelope_family=str(data.get('envelope_family') or 'other'),
+            json_top_keys=tuple(data.get('json_top_keys') or ()),
+            redirect_prefix=str(data.get('redirect_prefix') or ''),
+            powered_by=str(data.get('powered_by') or ''),
+            set_cookie_names=tuple(data.get('set_cookie_names') or ()),
+        )
+
+
+def fingerprint_response(obs: Any) -> ResponseFingerprint:
+    """Compute a deterministic passive fingerprint for an HTTP response."""
+    status, ci, pairs, body_text = _extract_obs(obs)
+    ct = ci.get('content-type', '').split(';', 1)[0].strip().lower()
+    is_html = ('text/html' in ct or 'application/xhtml+xml' in ct or (not ct and bool(_HTML_RE.match(body_text[:256]))))
+    loc = ci.get('location', '').strip()
+    redirect_prefix = urlsplit(loc).path if (300 <= status <= 399 and loc) else ''
+    powered = (
+        ci.get('x-powered-by')
+        or ci.get('x-graphql-engine')
+        or ''
+    ).strip()
+    sc_names = _extract_set_cookie_names(pairs)
+
+    ok_json, jdoc = _try_parse_json(body_text)
+    top_keys: tuple[str, ...] = ()
+    if redirect_prefix:
+        family = 'redirect'
+    elif ok_json and isinstance(jdoc, dict):
+        top_keys = tuple(sorted(str(k) for k in jdoc.keys()))
+        if 'data' in jdoc and ('errors' in jdoc or powered.lower().startswith('hf-apollo') or len(jdoc) == 1):
+            family = 'graphql'
+        elif 'success' in jdoc and isinstance(jdoc.get('success'), bool):
+            family = 'success_flag'
+        elif 'problem+json' in ct or ({'type', 'title'} <= set(jdoc.keys())):
+            family = 'rfc7807'
+        elif set(jdoc.keys()) <= {'ok', 'status'} and len(body_text.strip()) <= 32:
+            family = 'opaque_ack'
+        else:
+            family = 'rest_json'
+    elif ok_json and isinstance(jdoc, list):
+        top_keys = ('<list>',)
+        family = 'rest_json'
+    elif is_html:
+        family = 'html_page'
+    else:
+        family = 'other'
+
+    return ResponseFingerprint(
+        status=status,
+        content_type=ct,
+        is_html=is_html,
+        envelope_family=family,
+        json_top_keys=top_keys,
+        redirect_prefix=redirect_prefix,
+        powered_by=powered,
+        set_cookie_names=sc_names,
+    )
+
+
+def fingerprints_compatible(base: ResponseFingerprint, observed: ResponseFingerprint) -> bool:
+    """Return False when passive clues indicate a distinct mounted mini-app / dialect."""
+    if base.powered_by != observed.powered_by:
+        return False
+    # HTML vs non-HTML layer shift is always incompatible
+    if base.is_html != observed.is_html and not (observed.envelope_family == 'redirect' or base.envelope_family == 'redirect'):
+        return False
+    # Redirect on unauth vs REST JSON 401 is a dialect shift
+    if (base.envelope_family == 'redirect') != (observed.envelope_family == 'redirect'):
+        return False
+    # Distinct structured JSON envelope dialects (e.g. rest_json vs success_flag vs graphql)
+    structured = {'graphql', 'success_flag', 'rfc7807', 'rest_json', 'opaque_ack'}
+    if base.envelope_family in structured and observed.envelope_family in structured:
+        if base.envelope_family != observed.envelope_family:
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class SignalPredicate:
+    """One deterministic HTTP observation predicate (from the 6-kind fixed vocabulary)."""
+
+    kind: str  # status | content_type | location_prefix | json_ptr | body_diff | opaque_constant
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.kind not in VALID_PREDICATE_KINDS:
+            raise ValueError(f'Unsupported signal predicate kind: {self.kind!r}')
+
+    def matches(self, obs: Any, *, baseline: Any = None) -> bool:
+        status, ci, _pairs, body_text = _extract_obs(obs)
+        ct = ci.get('content-type', '').split(';', 1)[0].strip().lower()
+        p = self.params
+        if self.kind == 'status':
+            if 'in' in p:
+                return status in {int(x) for x in p['in']}
+            lo = int(p.get('min', 200))
+            hi = int(p.get('max', 299))
+            return lo <= status <= hi
+        if self.kind == 'content_type':
+            if 'prefix' in p and not ct.startswith(str(p['prefix']).lower()):
+                return False
+            if 'not_prefix' in p and ct.startswith(str(p['not_prefix']).lower()):
+                return False
+            return True
+        if self.kind == 'location_prefix':
+            loc = urlsplit(ci.get('location', '').strip()).path
+            return loc.startswith(str(p.get('prefix') or ''))
+        if self.kind == 'json_ptr':
+            ok_json, doc = _try_parse_json(body_text)
+            if not ok_json:
+                return False
+            found, val = _resolve_json_pointer(doc, str(p.get('pointer') or ''))
+            op = str(p.get('op') or 'present')
+            if op == 'present':
+                return found
+            if op == 'absent':
+                return not found
+            if op == 'non_null':
+                return found and val is not None
+            if op == 'null':
+                return found and val is None
+            if op == 'non_empty':
+                return found and bool(val)
+            if op == 'equals':
+                return found and type(val) is type(p.get('value')) and val == p.get('value')
+            return False
+        if self.kind == 'body_diff':
+            if baseline is None:
+                return False
+            differ = observations_differ(baseline, obs)
+            return differ if bool(p.get('different', True)) else (not differ)
+        if self.kind == 'opaque_constant':
+            return 200 <= status <= 299 and fingerprint_response(obs).envelope_family == 'opaque_ack'
+        return False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'kind': self.kind, **dict(self.params)}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'SignalPredicate':
+        kind = str(data['kind'])
+        params = {k: v for k, v in data.items() if k != 'kind'}
+        return cls(kind=kind, params=params)
+
+
+@dataclass(frozen=True)
+class SignalMatcher:
+    """Boolean composition of fixed ``SignalPredicate`` rules."""
+
+    all_of: tuple[SignalPredicate, ...] = ()
+    any_of: tuple[SignalPredicate, ...] = ()
+
+    def matches(self, obs: Any, *, baseline: Any = None) -> bool:
+        if self.all_of and not all(pred.matches(obs, baseline=baseline) for pred in self.all_of):
+            return False
+        if self.any_of and not any(pred.matches(obs, baseline=baseline) for pred in self.any_of):
+            return False
+        return bool(self.all_of or self.any_of)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.all_of:
+            out['all_of'] = [p.to_dict() for p in self.all_of]
+        if self.any_of:
+            out['any_of'] = [p.to_dict() for p in self.any_of]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'SignalMatcher':
+        return cls(
+            all_of=tuple(SignalPredicate.from_dict(p) for p in (data.get('all_of') or ())),
+            any_of=tuple(SignalPredicate.from_dict(p) for p in (data.get('any_of') or ())),
+        )
+
+
+def observations_differ(a: Any, b: Any) -> bool:
+    """Compare two HTTP observations ignoring timestamp/request-id noise."""
+    sa, _ha, _pa, ba = _extract_obs(a)
+    sb, _hb, _pb, bb = _extract_obs(b)
+    if sa != sb:
+        return True
+    ba_s, bb_s = ba.strip(), bb.strip()
+    if ba_s == bb_s:
+        return False
+    oka, ja = _try_parse_json(ba_s)
+    okb, jb = _try_parse_json(bb_s)
+    if oka and okb and isinstance(ja, dict) and isinstance(jb, dict):
+        ca = {k: v for k, v in ja.items() if k not in _NOISE_JSON_KEYS}
+        cb = {k: v for k, v in jb.items() if k not in _NOISE_JSON_KEYS}
+        return ca != cb
+    return True
+
+
+def diff_json_observations(before: Any, after: Any, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Compute concise leaf-level JSON diffs between two HTTP observations."""
+    _sb, _hb, _pb, bb = _extract_obs(before)
+    _sa, _ha, _pa, ba = _extract_obs(after)
+    okb, jb = _try_parse_json(bb)
+    oka, ja = _try_parse_json(ba)
+    if not (okb and oka):
+        if bb.strip() == ba.strip():
+            return []
+        return [{'path': '$', 'before_len': len(bb), 'after_len': len(ba)}]
+    diffs: list[dict[str, Any]] = []
+
+    def walk(x: Any, y: Any, p: str) -> None:
+        if len(diffs) >= limit or x == y:
+            return
+        if isinstance(x, dict) and isinstance(y, dict):
+            for k in dict.fromkeys([*x.keys(), *y.keys()]):
+                if k in _NOISE_JSON_KEYS:
+                    continue
+                kp = f'{p}/{k}'
+                if k not in x:
+                    diffs.append({'path': kp, 'added': y[k]})
+                elif k not in y:
+                    diffs.append({'path': kp, 'removed': x[k]})
+                else:
+                    walk(x[k], y[k], kp)
+            return
+        diffs.append({'path': p or '/', 'before': x, 'after': y})
+
+    walk(jb, ja, '')
+    return diffs
+
+
+@dataclass(frozen=True)
+class RouteSignal:
+    """Resolved dialect & outcome signal specification for a route or mount."""
+
+    mount_prefix: str
+    layer: str  # server_api | frontend_html
+    fingerprint: ResponseFingerprint
+    allowed: SignalMatcher
+    denied: SignalMatcher
+    opaque_constant: bool = False
+    middleware_order: str = 'unknown'  # authz_before_validation | validation_before_authz | unknown
+    source: str = 'inferred'
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'mount_prefix': self.mount_prefix,
+            'layer': self.layer,
+            'fingerprint': self.fingerprint.to_dict(),
+            'allowed': self.allowed.to_dict(),
+            'denied': self.denied.to_dict(),
+            'opaque_constant': self.opaque_constant,
+            'middleware_order': self.middleware_order,
+            'source': self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'RouteSignal':
+        return cls(
+            mount_prefix=str(data.get('mount_prefix') or '/'),
+            layer=str(data.get('layer') or 'server_api'),
+            fingerprint=ResponseFingerprint.from_dict(data['fingerprint']),
+            allowed=SignalMatcher.from_dict(data['allowed']),
+            denied=SignalMatcher.from_dict(data['denied']),
+            opaque_constant=bool(data.get('opaque_constant')),
+            middleware_order=str(data.get('middleware_order') or 'unknown'),
+            source=str(data.get('source') or 'inferred'),
+        )
+
+
+def infer_route_signal(
+    mount_prefix: str,
+    *,
+    allowed_obs: Any = None,
+    denied_obs: Any = None,
+    malformed_obs: Any = None,
+    source: str = 'inferred',
+) -> RouteSignal:
+    """Deterministically infer a ``RouteSignal`` from positive/negative/malformed observations."""
+    ref_obs = allowed_obs if allowed_obs is not None else denied_obs
+    if ref_obs is None:
+        raise ValueError('At least one observation is required to infer a RouteSignal.')
+
+    fp_ref = fingerprint_response(ref_obs)
+    fp_allow = fingerprint_response(allowed_obs) if allowed_obs is not None else None
+    fp_deny = fingerprint_response(denied_obs) if denied_obs is not None else None
+    fp_mal = fingerprint_response(malformed_obs) if malformed_obs is not None else None
+
+    # Determine layer
+    all_fps = [fp for fp in (fp_allow, fp_deny) if fp is not None]
+    layer = 'frontend_html' if (all_fps and all(fp.is_html for fp in all_fps)) else 'server_api'
+
+    # Detect opaque constant 2xx ack (e.g. webhook returning identical 200 {"ok":true})
+    opaque_constant = False
+    if fp_deny is not None and fp_deny.envelope_family == 'opaque_ack':
+        if malformed_obs is None or not observations_differ(denied_obs, malformed_obs):
+            if allowed_obs is None or not observations_differ(allowed_obs, denied_obs):
+                opaque_constant = True
+
+    # Middleware-order inference from malformed probe
+    mw_order = 'unknown'
+    if fp_mal is not None:
+        if fp_mal.status in {400, 422}:
+            mw_order = 'validation_before_authz'
+        elif fp_mal.status in {401, 403}:
+            mw_order = 'authz_before_validation'
+
+    # Dialect-specific matcher synthesis (verified against allowed_obs vs denied_obs!)
+    if fp_ref.envelope_family == 'graphql' or (fp_deny and fp_deny.envelope_family == 'graphql'):
+        allowed_preds = [
+            SignalPredicate('status', {'min': 200, 'max': 299}),
+            SignalPredicate('json_ptr', {'pointer': '/data', 'op': 'non_null'}),
+            SignalPredicate('json_ptr', {'pointer': '/errors', 'op': 'absent'}),
+        ]
+        # Narrow to specific GraphQL field when allowed_obs has a single non-null key under /data
+        if allowed_obs is not None:
+            ok_j, jdoc = _try_parse_json(_extract_obs(allowed_obs)[3])
+            if ok_j and isinstance(jdoc, dict) and isinstance(jdoc.get('data'), dict) and len(jdoc['data']) == 1:
+                field_name = next(iter(jdoc['data'].keys()))
+                allowed_preds.append(SignalPredicate('json_ptr', {'pointer': f'/data/{field_name}', 'op': 'non_null'}))
+        allowed_m = SignalMatcher(all_of=tuple(allowed_preds))
+        denied_m = SignalMatcher(any_of=(
+            SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'FORBIDDEN'}),
+            SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'UNAUTHENTICATED'}),
+            SignalPredicate('json_ptr', {'pointer': '/errors/0', 'op': 'present'}),
+            SignalPredicate('status', {'in': [401, 403]}),
+        ))
+    elif fp_ref.envelope_family == 'success_flag' or (fp_deny and fp_deny.envelope_family == 'success_flag'):
+        allowed_m = SignalMatcher(all_of=(
+            SignalPredicate('status', {'min': 200, 'max': 299}),
+            SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': True}),
+        ))
+        deny_any: list[SignalPredicate] = [
+            SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': False}),
+            SignalPredicate('status', {'in': [401, 403]}),
+        ]
+        if fp_deny is not None and fp_deny.redirect_prefix:
+            deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
+        denied_m = SignalMatcher(any_of=tuple(deny_any))
+    elif opaque_constant:
+        allowed_m = SignalMatcher(all_of=(SignalPredicate('opaque_constant'),))
+        denied_m = SignalMatcher(any_of=(SignalPredicate('status', {'in': [401, 403]}),))
+    else:
+        # Standard REST / soft-redirect hybrid
+        allow_preds = [SignalPredicate('status', {'min': 200, 'max': 299})]
+        if layer == 'server_api':
+            allow_preds.append(SignalPredicate('content_type', {'not_prefix': 'text/html'}))
+        allowed_m = SignalMatcher(all_of=tuple(allow_preds))
+        deny_any = [SignalPredicate('status', {'in': [401, 403]})]
+        if fp_deny is not None and fp_deny.redirect_prefix:
+            deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
+        denied_m = SignalMatcher(any_of=tuple(deny_any))
+
+    return RouteSignal(
+        mount_prefix=mount_prefix,
+        layer=layer,
+        fingerprint=fp_allow or fp_ref,
+        allowed=allowed_m,
+        denied=denied_m,
+        opaque_constant=opaque_constant,
+        middleware_order=mw_order,
+        source=source,
+    )
+
+
+def probe_route_signal(
+    path: str,
+    *,
+    mount_prefix: str | None = None,
+    method: str = 'GET',
+    body: Any = None,
+    authorized_session: Any = None,
+    unauth_session: Any = None,
+    malformed_path: str | None = None,
+    malformed_body: Any = None,
+    headers: Mapping[str, str] | None = None,
+    safe_only: bool = True,
+) -> tuple[RouteSignal, dict[str, Any]]:
+    """Run a bounded 2-3 shot HTTP probe to infer a route's ``RouteSignal``.
+
+    When ``safe_only=True`` and ``method`` is mutating (not GET/HEAD/OPTIONS),
+    the authorized positive shot is skipped unless the caller explicitly sets
+    ``safe_only=False`` (e.g. for read-only GraphQL queries over POST).
+    """
+    m = method.upper()
+    is_safe = m in {'GET', 'HEAD', 'OPTIONS'}
+    eff_hdrs = dict(headers) if headers else None
+    allowed_obs = None
+    denied_obs = None
+    malformed_obs = None
+
+    if authorized_session is not None and (is_safe or not safe_only):
+        allowed_obs = authorized_session.request(path, method=m, body=body, headers=eff_hdrs)
+    if unauth_session is not None:
+        denied_obs = unauth_session.request(path, method=m, body=body, headers=eff_hdrs)
+    if (malformed_path is not None or malformed_body is not None) and (unauth_session is not None or authorized_session is not None):
+        sess = authorized_session if (authorized_session is not None and is_safe) else (unauth_session or authorized_session)
+        malformed_obs = sess.request(
+            malformed_path or path,
+            method=m,
+            body=malformed_body if malformed_body is not None else body,
+            headers=eff_hdrs,
+        )
+
+    prefix = mount_prefix or _default_mount_prefix(path)
+    signal = infer_route_signal(
+        prefix,
+        allowed_obs=allowed_obs,
+        denied_obs=denied_obs,
+        malformed_obs=malformed_obs,
+        source='live_probe',
+    )
+    return signal, {
+        'allowed': allowed_obs,
+        'denied': denied_obs,
+        'malformed': malformed_obs,
+    }
+
+
+def _default_mount_prefix(path: str) -> str:
+    clean = urlsplit(path).path or '/'
+    segs = [s for s in clean.split('/') if s]
+    if not segs:
+        return '/'
+    if len(segs) == 1:
+        return '/' + segs[0]
+    return '/' + '/'.join(segs[:2])

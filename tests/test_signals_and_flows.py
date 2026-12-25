@@ -1,0 +1,281 @@
+"""Unit tests for Treadway response fingerprinting, signal matchers, and verification flows."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+
+from treadway.sessions import HttpSession
+from treadway.signals import (
+    SignalMatcher,
+    SignalPredicate,
+    fingerprint_response,
+    fingerprints_compatible,
+    infer_route_signal,
+    probe_route_signal,
+)
+from treadway.verification_flows import (
+    run_cross_object_read_flow,
+    run_dual_actor_access_flow,
+    run_mutation_canary,
+    run_session_revocation_flow,
+    run_state_change_flow,
+)
+
+
+@contextmanager
+def _mini_polyglot_server(*, enforce_controls: bool = True):
+    state = {
+        'profile_name': 'Alice',
+        'call_status': 'IN_PROGRESS',
+        'revoked': set(),
+    }
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code, doc, extra=None):
+            raw = json.dumps(doc).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            for k, v in (extra or ()):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _cookies(self):
+            out = {}
+            for p in (self.headers.get('Cookie') or '').split(';'):
+                if '=' in p:
+                    k, v = p.split('=', 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+        def _role(self):
+            tok = self._cookies().get('sid')
+            if not tok or tok in state['revoked']:
+                return None
+            return 'admin' if tok == 'adm' else 'user'
+
+        def do_GET(self):
+            role = self._role()
+            if self.path == '/api/v1/profile':
+                if not role:
+                    return self._json(401, {'error': 'unauth'})
+                return self._json(200, {'profile': {'display_name': state['profile_name']}})
+            if self.path == '/api/v1/session':
+                if role:
+                    return self._json(200, {'user': role})
+                if self._cookies().get('sdata') == 'cached':
+                    return self._json(200, {'user': 'user', 'cached': True})
+                return self._json(401, {'error': 'unauth'})
+            if self.path == '/api/v1/doc/1':
+                if not role:
+                    return self._json(401, {'error': 'unauth'})
+                return self._json(200, {'doc': 'secret-1'})
+            if self.path in {'/api/v1/obj/1', '/api/v1/obj/2'}:
+                if not role:
+                    return self._json(401, {'error': 'unauth'})
+                if self.path == '/api/v1/obj/2' and enforce_controls and role != 'admin':
+                    return self._json(403, {'error': 'forbidden'})
+                return self._json(200, {'id': self.path[-1], 'owner': 'u1' if self.path[-1] == '1' else 'u2'})
+            if self.path == '/api/billing/invoices':
+                hdrs = [('X-Powered-By', 'LegacyBilling/1.4')]
+                if not role:
+                    self.send_response(302)
+                    self.send_header('Location', '/legacy-login')
+                    self.send_header('X-Powered-By', 'LegacyBilling/1.4')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if enforce_controls and role != 'admin':
+                    return self._json(200, {'success': False, 'message': 'Access denied'}, extra=hdrs)
+                return self._json(200, {'success': True, 'records': [{'id': 'INV-1'}]}, extra=hdrs)
+            if self.path == '/api/v1/calls/c1':
+                if not role:
+                    return self._json(401, {'error': 'unauth'})
+                return self._json(200, {'call': {'id': 'c1', 'status': state['call_status']}})
+            self._json(404, {'error': 'not found'})
+
+        def do_PATCH(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            if self.path == '/api/v1/profile':
+                if not self._role():
+                    return self._json(401, {'error': 'unauth'})
+                state['profile_name'] = body['display_name']
+                return self._json(200, {'profile': {'display_name': state['profile_name']}})
+            self._json(404, {'error': 'not found'})
+
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            if self.path == '/login':
+                tok = 'adm' if body.get('role') == 'admin' else 'usr'
+                return self._json(200, {'ok': True}, extra=[
+                    ('Set-Cookie', f'sid={tok}; Path=/'),
+                    ('Set-Cookie', 'sdata=cached; Path=/'),
+                ])
+            if self.path == '/logout':
+                tok = self._cookies().get('sid')
+                if enforce_controls and tok:
+                    state['revoked'].add(tok)
+                return self._json(200, {'status': 'out'}, extra=[
+                    ('Set-Cookie', 'sid=; Max-Age=0; Path=/'),
+                    ('Set-Cookie', 'sdata=; Max-Age=0; Path=/'),
+                ])
+            if self.path == '/graphql':
+                role = self._role()
+                hdrs = [('X-GraphQL-Engine', 'HF-Apollo/3')]
+                if not role:
+                    return self._json(200, {'data': None, 'errors': [{'extensions': {'code': 'UNAUTHENTICATED'}}]}, extra=hdrs)
+                if enforce_controls and role != 'admin':
+                    return self._json(200, {'data': {'adminLog': None}, 'errors': [{'extensions': {'code': 'FORBIDDEN'}}]}, extra=hdrs)
+                return self._json(200, {'data': {'adminLog': [{'id': 1}]}}, extra=hdrs)
+            if self.path == '/v1/webhook':
+                if not enforce_controls:
+                    state['call_status'] = body.get('status', 'COMPLETED')
+                return self._json(200, {'ok': True})
+            self._json(404, {'error': 'not found'})
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f'http://127.0.0.1:{srv.server_address[1]}'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _session(origin: str, role: str) -> HttpSession:
+    s = HttpSession(actor=role, origin=origin)
+    assert s.request('/login', method='POST', body={'role': role}).status == 200
+    return s
+
+
+def test_fingerprints_detect_mounted_mini_app_drift():
+    with _mini_polyglot_server(enforce_controls=True) as origin:
+        adm = _session(origin, 'admin')
+        anon = HttpSession(actor='anon', origin=origin)
+        fp_rest = fingerprint_response(adm.request('/api/v1/profile'))
+        fp_billing = fingerprint_response(adm.request('/api/billing/invoices'))
+        fp_gql = fingerprint_response(adm.request('/graphql', method='POST', body={'query': '{ adminLog }'}))
+        fp_billing_anon = fingerprint_response(anon.request('/api/billing/invoices'))
+
+        assert fp_rest.envelope_family == 'rest_json'
+        assert fp_billing.envelope_family == 'success_flag'
+        assert fp_gql.envelope_family == 'graphql'
+        assert fp_billing_anon.envelope_family == 'redirect'
+        assert not fingerprints_compatible(fp_rest, fp_billing)
+        assert not fingerprints_compatible(fp_rest, fp_gql)
+
+
+def test_probe_route_signal_and_dual_actor_flow_across_graphql_and_legacy_billing():
+    with _mini_polyglot_server(enforce_controls=True) as origin:
+        adm = _session(origin, 'admin')
+        usr = _session(origin, 'user')
+        anon = HttpSession(actor='anon', origin=origin)
+
+        # GraphQL always-200 dialect
+        gql_sig, _ = probe_route_signal(
+            '/graphql', method='POST', body={'query': '{ adminLog }'},
+            authorized_session=adm, unauth_session=anon, safe_only=False,
+        )
+        assert gql_sig.layer == 'server_api'
+        res_gql = run_dual_actor_access_flow(
+            adm, usr, path='/graphql', method='POST', body={'query': '{ adminLog }'},
+            allowed_signal=gql_sig.allowed, denied_signal=gql_sig.denied,
+        )
+        assert res_gql.outcome == 'denied'
+
+        # Legacy /api/billing/* 200 {success:bool} + 302 /legacy-login dialect
+        bill_sig, _ = probe_route_signal('/api/billing/invoices', authorized_session=adm, unauth_session=anon)
+        res_bill = run_dual_actor_access_flow(
+            adm, usr, path='/api/billing/invoices',
+            allowed_signal=bill_sig.allowed, denied_signal=bill_sig.denied,
+        )
+        assert res_bill.outcome == 'denied'
+
+    # Flip to vulnerable -> both flows flip deterministically to 'allowed'!
+    with _mini_polyglot_server(enforce_controls=False) as origin:
+        adm = _session(origin, 'admin')
+        usr = _session(origin, 'user')
+        assert run_dual_actor_access_flow(
+            adm, usr, path='/graphql', method='POST', body={'query': '{ adminLog }'},
+            allowed_signal=gql_sig.allowed, denied_signal=gql_sig.denied,
+        ).outcome == 'allowed'
+        assert run_dual_actor_access_flow(
+            adm, usr, path='/api/billing/invoices',
+            allowed_signal=bill_sig.allowed, denied_signal=bill_sig.denied,
+        ).outcome == 'allowed'
+
+
+def test_mutation_canary_cross_object_state_change_and_session_revocation():
+    rest_allow = SignalMatcher(all_of=(SignalPredicate('status', {'min': 200, 'max': 299}),))
+    rest_deny = SignalMatcher(any_of=(SignalPredicate('status', {'in': [401, 403]}),))
+
+    with _mini_polyglot_server(enforce_controls=True) as origin:
+        usr = _session(origin, 'user')
+        anon = HttpSession(actor='anon', origin=origin)
+
+        # Reversible profile canary
+        canary = run_mutation_canary(
+            usr, read_path='/api/v1/profile', mutate_path='/api/v1/profile',
+            field_name='display_name', canary_value='Alice-Canary',
+            original_value_getter=lambda j: j['profile']['display_name'],
+        )
+        assert canary.outcome == 'state_changed'
+        assert canary.reverted is True
+        assert usr.request('/api/v1/profile').json()['profile']['display_name'] == 'Alice'
+
+        # Single-account cross-object read (patched -> denied)
+        assert run_cross_object_read_flow(
+            usr, own_path='/api/v1/obj/1', foreign_path='/api/v1/obj/2',
+            allowed_signal=rest_allow, denied_signal=rest_deny,
+        ).outcome == 'denied'
+
+        # Silent-drop webhook (patched -> unchanged despite 200 {"ok":true}!)
+        sc_p = run_state_change_flow(
+            usr, anon, read_path='/api/v1/calls/c1', action_path='/v1/webhook',
+            allowed_read_signal=rest_allow, action_body={'status': 'COMPLETED'},
+        )
+        assert sc_p.outcome == 'unchanged'
+
+        # Dual-cookie session revocation (patched -> primary token revoked, cache replay reported separately!)
+        rev_p = run_session_revocation_flow(
+            usr, protected_path='/api/v1/doc/1', logout_path='/logout',
+            primary_cookie_name='sid', allowed_signal=rest_allow, denied_signal=rest_deny,
+            session_check_path='/api/v1/session',
+        )
+        assert rev_p.outcome == 'revoked'
+        assert rev_p.details['full_jar_cache_replay_accepted'] is True
+
+    with _mini_polyglot_server(enforce_controls=False) as origin:
+        usr = _session(origin, 'user')
+        anon = HttpSession(actor='anon', origin=origin)
+
+        # Single-account cross-object read (vuln -> allowed!)
+        assert run_cross_object_read_flow(
+            usr, own_path='/api/v1/obj/1', foreign_path='/api/v1/obj/2',
+            allowed_signal=rest_allow, denied_signal=rest_deny,
+        ).outcome == 'allowed'
+
+        # Vulnerable webhook -> state_changed with exact JSON diff!
+        sc_v = run_state_change_flow(
+            usr, anon, read_path='/api/v1/calls/c1', action_path='/v1/webhook',
+            allowed_read_signal=rest_allow, action_body={'status': 'COMPLETED'},
+        )
+        assert sc_v.outcome == 'state_changed'
+        assert any(d['path'] == '/call/status' and d['after'] == 'COMPLETED' for d in sc_v.diff)
+
+        # Vulnerable logout -> primary token survived!
+        rev_v = run_session_revocation_flow(
+            usr, protected_path='/api/v1/doc/1', logout_path='/logout',
+            primary_cookie_name='sid', allowed_signal=rest_allow, denied_signal=rest_deny,
+        )
+        assert rev_v.outcome == 'survived'
