@@ -326,3 +326,24 @@ def test_default_user_agent_avoids_python_urllib_and_respects_overrides():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_export_and_import_cookies_preserves_host_only_scope_and_session(app):
+    origin, _calls = app
+    src = HttpSession(actor="alice", origin=origin)
+    src.request("/login")
+    exported = src.export_cookies()
+    assert len(exported) == 1
+    assert exported[0]["name"] == "user"
+    assert exported[0]["value"] == "a"
+    assert exported[0]["domain_specified"] is False
+
+    dst = HttpSession(actor="alice", origin=origin)
+    assert dst.request("/session").json() == {"principal": None}
+    count = dst.import_cookies(exported)
+    assert count == 1
+    assert dst.request("/session").json() == {"principal": "a"}
+    assert dst.export_cookies()[0]["domain_specified"] is False
+
+    # Malformed entries are ignored safely.
+    assert dst.import_cookies([{"value": "missing-name"}, "not-a-dict", {"name": ""}]) == 0

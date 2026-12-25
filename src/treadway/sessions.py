@@ -220,6 +220,58 @@ class HttpSession:
         self.max_body_bytes = max_body_bytes
         self.user_agent = user_agent
 
+    def export_cookies(self):
+        """Export current session cookies as JSON-serializable dicts."""
+        with self._lease():
+            return [
+                {
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "domain_specified": bool(c.domain_specified),
+                    "domain_initial_dot": bool(c.domain_initial_dot),
+                    "path": c.path,
+                    "secure": bool(c.secure),
+                }
+                for c in self._jar
+            ]
+
+    def import_cookies(self, cookies):
+        """Import serialized cookie dicts into this session's cookie jar."""
+        host = urlsplit(self.origin).hostname or "127.0.0.1"
+        imported = 0
+        with self._lease():
+            for item in cookies or ():
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                raw_domain = str(item.get("domain") or host)
+                dom_spec = bool(item.get("domain_specified", False))
+                dom_dot = bool(item.get("domain_initial_dot", raw_domain.startswith(".")))
+                cookie = Cookie(
+                    version=0,
+                    name=name,
+                    value=str(item.get("value", "")),
+                    port=None,
+                    port_specified=False,
+                    domain=raw_domain,
+                    domain_specified=dom_spec,
+                    domain_initial_dot=dom_dot,
+                    path=str(item.get("path") or "/"),
+                    path_specified=True,
+                    secure=bool(item.get("secure", False)),
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+                self._jar.set_cookie(cookie)
+                imported += 1
+        return imported
+
     @contextmanager
     def _lease(self):
         if not self._lock.acquire(blocking=False):
