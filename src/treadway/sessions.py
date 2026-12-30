@@ -204,7 +204,7 @@ class HttpSession:
             _read_only.reset(token)
 
     def __init__(self, *, actor, origin, credential_headers=None, max_body_bytes=DEFAULT_RESPONSE_BODY_BYTES,
-                 user_agent=DEFAULT_USER_AGENT):
+                 user_agent=DEFAULT_USER_AGENT, sse_read_seconds=1.5):
         parsed = urlsplit(origin)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password
                 or parsed.path or parsed.query or parsed.fragment or not actor or type(max_body_bytes) is not int or max_body_bytes <= 0):
@@ -212,6 +212,8 @@ class HttpSession:
         if user_agent is not None and (not isinstance(user_agent, str)
                                        or any(ord(c) < 32 or ord(c) == 127 for c in user_agent)):
             raise ValueError("invalid_header")
+        if not isinstance(sse_read_seconds, (int, float)) or sse_read_seconds <= 0:
+            raise ValueError("positive_sse_read_seconds_required")
         self.actor, self.origin = actor, origin
         self.session_id = uuid.uuid4().hex
         self._credentials = credential_headers
@@ -219,6 +221,7 @@ class HttpSession:
         self._lock = Lock()
         self.max_body_bytes = max_body_bytes
         self.user_agent = user_agent
+        self.sse_read_seconds = float(sse_read_seconds)
 
     def export_cookies(self):
         """Export current session cookies as JSON-serializable dicts."""
@@ -343,25 +346,38 @@ class HttpSession:
                 response = error
             with response:
                 stream = response.fp if isinstance(response, HTTPError) else response
+                resp_ct = str(response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                is_sse = (resp_ct == "text/event-stream")
+                read_deadline = min(deadline, time.monotonic() + self.sse_read_seconds) if is_sse else deadline
+                if is_sse and hasattr(stream, "fp") and isinstance(getattr(stream.fp, "raw", None), DeadlineReader):
+                    stream.fp.raw.deadline = read_deadline
                 content = bytearray()
                 complete = True
                 while len(content) <= self.max_body_bytes:
-                    remaining = deadline-time.monotonic()
+                    remaining = read_deadline - time.monotonic()
                     if remaining <= 0:
-                        complete = False
+                        if not is_sse:
+                            complete = False
                         break
                     try:
                         chunk = stream.read1(min(65536, self.max_body_bytes+1-len(content)))
                         if not chunk:
                             break
                         content.extend(chunk)
+                        if is_sse and (b"\n\n" in content or b"\r\n\r\n" in content):
+                            break
+                    except TimeoutError:
+                        if not is_sse:
+                            complete = False
+                        break
                     except (OSError, HTTPException):
-                        complete = False
+                        if not (is_sse and content):
+                            complete = False
                         break
                 declared = response.headers.get("Content-Length")
                 # HEAD has no response body; its Content-Length describes the
                 # corresponding GET representation, not bytes we must receive.
-                if method != "HEAD" and declared is not None and (not declared.isdecimal() or len(content) != int(declared)):
+                if method != "HEAD" and not is_sse and declared is not None and (not declared.isdecimal() or len(content) != int(declared)):
                     complete = False
                 return HttpObservation(self.actor, self.session_id, response.code,
                                        complete and len(content) <= self.max_body_bytes, bytes(content[:self.max_body_bytes]),
