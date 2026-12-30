@@ -523,3 +523,13 @@ def run_session_revocation_flow(
             'full_jar_cache_replay_accepted': cache_replay_accepted,
         },
     )
+
+
+from .sse import (  # noqa: E402,F401
+    SSEEvent,
+    SSESubscriptionCapture,
+    SSESubscriptionFlow,
+    parse_sse_block,
+    parse_sse_frames,
+    run_sse_cross_transaction_flow,
+)
