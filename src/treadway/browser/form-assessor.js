@@ -148,7 +148,7 @@ class FormAssessor {
     return candidates.map(c => {
       const f = snapshot.fields.find(f => f.ref === c.ref);
       if (!f || !c.source || typeof c.source !== 'string') throw new Error('known_field_and_candidate_source_required');
-      if (f.redacted) throw new Error('sensitive_field_requires_authentication_helper');
+      if (f.redacted || f.sensitive) throw new Error('sensitive_field_requires_authentication_helper');
       const toggle = ['checkbox','radio'].includes(f.type);
       const text = f.tag === 'textarea' || (f.tag === 'input' && ['text','email','tel','url','search','number',''].includes(f.type || ''));
       const select = f.tag === 'select';
@@ -240,7 +240,7 @@ class FormAssessor {
       choice=current.binding;
       action={...current.option,fieldRef,choice};
     } else if (intent === 'press_enter') {
-      action = snapshot.fields.find(f=>f.ref===actionRef && !f.redacted && !f.readonly &&
+      action = snapshot.fields.find(f=>f.ref===actionRef && !f.redacted && !f.sensitive && !f.readonly &&
         f.tag==='input' && ['text','email','tel','url','search','number',''].includes(f.type||''));
     } else throw new Error('unknown_action_intent');
     if (!action) throw new Error('select_an_observed_action_reference');
@@ -301,7 +301,7 @@ function redactFieldValues(snapshot) {
 function errorKind(e) { return e.code === 'CDP_COMMAND_TIMEOUT' ? 'command_timeout_outcome_unknown' : String(e.message || e).split('\n')[0].slice(0,200); }
 function guidance(s) {
   return { decisionActions:s.actions.filter(a=>a.visible).map(a=>({ref:a.ref,label:a.label,disabled:a.disabled,inScope:a.inScope,associatedWithScope:a.associatedWithScope,behaviour:a.behaviour})),
-    declaredRequiredEmpty:s.fields.filter(f=>f.visible&&!f.disabled&&f.required&&!f.redacted&&
+    declaredRequiredEmpty:s.fields.filter(f=>f.visible&&!f.disabled&&f.required&&!f.redacted&&!f.sensitive&&
       (f.type==='radio' ? !s.fields.some(x=>x.type==='radio'&&x.name===f.name&&x.form===f.form&&x.checked) : f.type==='checkbox' ? !f.checked : f.value==='' ))
       .map(f=>({ref:f.ref,label:f.label,id:f.id,value:f.value,checked:f.checked,requiredSource:'declared_constraint',validationMessage:f.validationMessage,descriptions:f.descriptions,errors:f.errors})),
     validationFeedback:s.fields.filter(f=>f.ariaInvalid==='true'||f.validity?.valid===false||f.errors.length)

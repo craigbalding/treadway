@@ -254,29 +254,33 @@ test('Entra construction is passive; credential-provider failures still retain a
   assert.equal(receipt.diagnostic.phase, 'credentials');
 });
 
-test('initial evidence is structural until credentials are resolved; a provider failure cannot leak page strings', async t => {
+test('initial evidence preserves target page strings while redacting SafeYOLO sgw_ infra tokens', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-initial-redaction-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-  const secret = 'synthetic-private-before-resolution';
-  const snap = {...PW, path: '/' + secret, body: 'Enter password ' + secret, links: [{txt: secret, id: secret}]};
+  const targetVal = 'synthetic-target-page-token';
+  const infraVal = 'sgw_infra_gateway_secret_1';
+  const snap = {...PW, path: '/' + targetVal, body: 'Enter password ' + targetVal + ' ' + infraVal, links: [{txt: targetVal, id: targetVal}]};
   const flow = new EntraLogin({cdp: {send: async () => ({result: {value: snap}})}}, {appOrigin: APP, evidenceRoot: dir,
-    credentials: async () => {throw new Error(secret);}, verifyPrincipal: async () => ({state: 'invalid'}), beforeSubmit: async () => false});
+    credentials: async () => {throw new Error('provider failed');}, verifyPrincipal: async () => ({state: 'invalid'}), beforeSubmit: async () => false});
   const receipt = await flow.run();
-  assert.equal(JSON.stringify(receipt).includes(secret), false);
-  assert.equal(fs.readFileSync(path.join(receipt.evidence.directory, 'events.jsonl'), 'utf8').includes(secret), false);
+  const eventsRaw = fs.readFileSync(path.join(receipt.evidence.directory, 'events.jsonl'), 'utf8');
+  assert.equal(eventsRaw.includes(targetVal), true);
+  assert.equal(JSON.stringify(receipt).includes(infraVal), false);
+  assert.equal(eventsRaw.includes(infraVal), false);
 });
 
-test('initial CDP error text is not retained before credential redaction is available', async t => {
+test('initial CDP error text preserves target diagnostic context and redacts SafeYOLO sgw_ tokens', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'treadway-initial-error-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   let credentialReads = 0;
-  const secret = 'synthetic-sensitive-initial-observation';
-  const flow = new EntraLogin({cdp: {send: async () => {throw new Error(secret);}}}, {appOrigin: APP, evidenceRoot: dir,
+  const infraVal = 'sgw_infra_cdp_secret_2';
+  const flow = new EntraLogin({cdp: {send: async () => {throw new Error('cdp-detail ' + infraVal);}}}, {appOrigin: APP, evidenceRoot: dir,
     credentials: async () => {credentialReads++; return {};}, verifyPrincipal: async () => ({state: 'invalid'}), beforeSubmit: async () => false});
   const result = await flow.run();
   assert.equal(credentialReads, 0); assert.equal(result.status, 'operation_incomplete');
-  assert.equal(JSON.stringify(result).includes(secret), false);
-  assert.equal(fs.readFileSync(path.join(result.evidence.directory, 'events.jsonl'), 'utf8').includes(secret), false);
+  assert.equal(JSON.stringify(result).includes('cdp-detail'), true);
+  assert.equal(JSON.stringify(result).includes(infraVal), false);
+  assert.equal(fs.readFileSync(path.join(result.evidence.directory, 'events.jsonl'), 'utf8').includes(infraVal), false);
 });
 
 test('a valid application with IdP-like prose reuses without credential resolution', async t => {

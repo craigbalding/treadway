@@ -34,7 +34,7 @@ class PreparedEdit{
     for(const name of names){
       const located=await this.locateField(name);
       const item=located.item;
-      if(!item.visible||item.disabled||item.readonly||item.redacted)throw new Error('prepared_edit_field_not_usable');
+      if(!item.visible||item.disabled||item.readonly||item.redacted||item.sensitive)throw new Error('prepared_edit_field_not_usable');
       fields.push({name,ref:item.ref,value:fieldValue(item)});
     }
     return fields;
