@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Treadway Flow Recorder",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Record web journeys with rich personas and assisted filling, then convert them into Treadway flows.",
   "minimum_chrome_version": "125",
   "action": { "default_title": "Open Treadway Flow Recorder" },

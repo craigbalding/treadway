@@ -16,7 +16,11 @@ registration-ready identities. Install the `skills/treadway-recorder` directory
 in your agent's skill directory, or have the agent read it from this checkout.
 
 The recorder observes HTTP request metadata and SafeYolo response IDs passively.
-HTTP bodies remain in SafeYolo's FlowStore. During a journey it also records full
+During a journey it also captures browser-visible HTTP headers and bodies into
+a bounded local cache, without masking cookies, authorization headers or body
+values. Its own extension-origin API/control traffic is excluded; application
+requests to those same hosts remain eligible. HTTP capture works independently
+of SafeYolo body retention and the WebSocket setting. It also records full
 WebSocket observations, including unmodified messages and handshake headers,
 and saves them with the journey and a companion Chrome HAR. Those exports can
 contain credentials and personal data. It adds no application request headers.
@@ -435,6 +439,20 @@ It works with both Downloads and chosen-folder journey storage:
 node recorder/stream.mjs /private/browser/session.json /private/capture/live.jsonl EXTENSION_ID 28800
 ```
 
+For live HTTP inspection, supply a fifth argument naming a private output cache:
+
+```sh
+node recorder/stream.mjs /private/browser/session.json /private/capture/live.jsonl EXTENSION_ID 28800 /private/capture/http/live
+```
+
+That directory contains an atomic `index.json` and one private JSON file per
+HTTP pair (`treadway.http-cache/1`). It is bounded to 256 MiB or 5,000 pairs,
+whichever comes first. The exporter catches up immediately while pairs are
+pending, then polls once a second. It copies the recorder's unmasked packets;
+it makes no application calls and performs no FlowStore lookup. Restarting
+against the same browser source resumes the HTTP cursor. Resetting extension
+storage or changing the browser source requires a new output directory.
+
 Use the exact extension ID from this profile and keep its panel open for initial
 connection. Run the exporter as a managed long-lived task in the browser's
 sandbox. Confirm the companion status file and **Live output connected** panel
@@ -481,8 +499,8 @@ revision signatures, extension build, exact request references, expected-outcome
 markers and unresolved gaps. Each content event stamps its loaded version; the
 panel distinguishes the loaded panel/background/page versions. A manifest does
 not prove request-body retention or successful persistence. Standalone captures
-retain browser events and passive request metadata; SafeYolo FlowStore bodies
-are available only when that optional integration actually recorded them.
+include locally captured HTTP pairs under `httpCapture`; check each body's
+capture state and gaps. SafeYolo FlowStore bodies are a separate optional source.
 
 
 The export uses `format: "treadway-journey-events/2"`. Consumers must check this
@@ -534,6 +552,34 @@ may have no journal join; record that limitation in the conversion evidence.
 `networkCapture.complete` describes only tracked network outcomes. It does not
 certify complete browser coverage, successful content drains, complete stored
 bodies, a correct account, or successful application persistence.
+
+## Local HTTP capture
+
+HTTP pairs are captured during every active journey, including supporting hosts.
+The recorder's own extension-origin requests are excluded from both the metadata
+journal and local HTTP pairs. Application traffic is identified by its browser
+initiator, not by a blacklist of provider domains.
+
+`httpCapture.pairs` in the saved journey contains `treadway.http-pair/1` packets:
+request URL/method, browser-visible request/response headers (including extra
+cookie/header observations), text or base64 bodies, run/step/tab/frame context,
+timestamps and explicit capture gaps. These packets are attached after the UI
+journal's API-key scrub: passwords, cookies, authorization headers and body values
+are never masked, including values equal to configured recorder API keys. The
+typed-password setting affects UI events, not these HTTP packets.
+
+The local IndexedDB cache retains at most 256 MiB or 5,000 whole pairs. Individual
+bodies have a 64 MiB capture budget; over-budget or unavailable bodies are marked
+uncaptured, never silently truncated. Old pairs expire as new ones arrive. The
+saved journey includes the current run's retained pairs, while the live exporter
+can copy them into another bounded private cache for immediate inspection.
+
+Chrome supplies decoded browser observations, not TLS bytes or exact wire
+encodings. Redirect response bodies, some cached responses and uploaded file
+contents may be unavailable. Observation begins at attachment; earlier traffic
+is not reconstructed. Stop drains accepted captures without replaying or
+cancelling application requests. HTTP observation uses Chrome's debugging
+indicator even when WebSocket capture is switched off.
 
 ## WebSocket capture
 

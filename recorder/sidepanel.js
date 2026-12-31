@@ -338,6 +338,8 @@
         // are attached afterwards, without any filtering or transformation.
         record = { ...record, webSocketCapture: sockets };
       }
+      if (record.httpCapture?.enabled) record = {...record,
+        httpCapture: await TreadwayHttpStore.createStore().recording(record.contextFields.run)};
       const text = JSON.stringify(Object.assign({ format: 'treadway-journey-events/2' }, record), null, 2) + '\n';
       const destination = await writeCaptureFile(text, record.contextFields.run);
       let harDestination;
@@ -422,6 +424,11 @@
   // ---- journey ---------------------------------------------------------------
   function renderRecordingControl() {
     const running = Boolean(status.journey);
+    const httpLine = $('http-status');
+    httpLine.hidden = !status.httpCapture;
+    if (status.httpCapture) httpLine.textContent = status.httpCapture.unavailable ? 'HTTP capture unavailable' :
+      'HTTP: ' + (status.httpCapture.count || 0) + ' local pairs · unmasked' +
+      (status.httpCapture.evicted ? ' · older pairs expired' : '');
     // Keep distinct commands: a delayed click from another panel must never
     // toggle a stopped run back on. Only one action is visible to the operator.
     const stopping = recordingAction === 'stop';

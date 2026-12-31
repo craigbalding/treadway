@@ -18,6 +18,7 @@ test('owned live stream catches late saved events, resumes privately and stops a
   if (!playwright) { if (process.env.RECORDER_REQUIRE_BROWSER) assert.fail('Playwright required'); t.skip('Playwright unavailable'); return; }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'recorder-stream-'));
   const profile = path.join(directory, 'profile'); const file = path.join(directory, 'live.jsonl'); const sessionFile = path.join(directory, 'session.json');
+  const httpOutput = path.join(directory, 'http', 'live');
   const proxy = http.createServer((_request, response) => { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end('{}'); });
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
   let context, child;
@@ -40,13 +41,24 @@ test('owned live stream catches late saved events, resumes privately and stops a
       contextStatus: 'fixture', events: [{ eventId: 'sample-live-run:e1', type: 'marker', name: 'Initial' }] }, requests: {} });
   });
   const panel = await context.newPage(); await panel.goto('chrome-extension://' + id + '/sidepanel.html');
+  await worker.evaluate(async () => httpStore.append({schema: 'treadway.http-pair/1', id: 'owned-live-pair', run: 'sample-live-run',
+    capture: {flow: {method: 'POST', full_url: 'https://support.example.test/raw', status_code: 200,
+      request_headers_json: [['Authorization', 'Bearer synthetic-agent-key']]},
+      request_body: {capture_state: 'captured', body_text: 'password=synthetic-agent-key'},
+      response_body: {capture_state: 'captured', body_text: 'synthetic-jev-key'}}}));
   let stderr = '';
   const start = () => {
-    child = spawn(process.execPath, [path.join(extension, 'stream.mjs'), sessionFile, file, id, '40'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(process.execPath, [path.join(extension, 'stream.mjs'), sessionFile, file, id, '40', httpOutput], { stdio: ['ignore', 'pipe', 'pipe'] });
     child.stderr.on('data', data => { stderr += data; });
   };
   const lines = () => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
   start(); await until(() => lines().some(item => item.eventId === 'sample-live-run:e1'));
+  await until(() => fs.existsSync(path.join(httpOutput, 'index.json')) && JSON.parse(fs.readFileSync(path.join(httpOutput, 'index.json'))).entries.length === 1);
+  const cached = JSON.parse(fs.readFileSync(path.join(httpOutput, 'index.json'))).entries[0];
+  const raw = JSON.parse(fs.readFileSync(path.join(httpOutput, cached.key + '.json')));
+  assert.equal(raw.capture.request_body.body_text, 'password=synthetic-agent-key');
+  assert.equal(raw.capture.response_body.body_text, 'synthetic-jev-key');
+  assert.equal(fs.statSync(path.join(httpOutput, cached.key + '.json')).mode & 0o777, 0o600);
   await until(async () => (await panel.locator('#live-output-status').textContent()).includes('connected'));
   const began = Date.now();
   await worker.evaluate(() => updateJourneys(state => appendEvent(state.journey, { type: 'marker', name: 'New event' })));
@@ -63,6 +75,7 @@ test('owned live stream catches late saved events, resumes privately and stops a
   start(); await until(() => fs.existsSync(file + '.status.json') && JSON.parse(fs.readFileSync(file + '.status.json')).state === 'connected');
   await new Promise(resolve => setTimeout(resolve, 1400));
   assert.equal(lines().length, count, 'restart does not duplicate delivered events or state');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(httpOutput, 'index.json'))).entries.length, 1);
   owner.session.generation = 'different-generation'; fs.writeFileSync(sessionFile, JSON.stringify(owner));
   await until(() => child.exitCode !== null);
   assert.equal(child.exitCode, 1, stderr);

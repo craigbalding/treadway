@@ -28,7 +28,12 @@
     return details.statusCode === 428 &&
       headerValues(details.responseHeaders, 'x-blocked-by').some((value) => value.toLowerCase() === 'test-context');
   }
-  const api = { headerValues, flowReference, at, metadata, isContextBlock };
+  function isRecorderTraffic(details, extensionId) {
+    const origin = extensionId ? 'chrome-extension://' + extensionId : '';
+    return !!origin && [details.initiator, details.documentUrl, details.documentURL].some(value =>
+      value === origin || typeof value === 'string' && value.startsWith(origin + '/'));
+  }
+  const api = { headerValues, flowReference, at, metadata, isContextBlock, isRecorderTraffic };
   root.TreadwayNetwork = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

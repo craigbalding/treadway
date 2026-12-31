@@ -3,6 +3,7 @@ importScripts('lib/fields.js', 'lib/personas.js', 'lib/persona-manager.js', 'lib
 importScripts('lib/schema-validator.js', 'lib/inference.js');
 importScripts('lib/network-activity.js');
 importScripts('lib/websocket-store.js', 'lib/websocket-capture.js');
+importScripts('lib/http-store.js', 'lib/http-capture.js');
 const Context = globalThis.TreadwayTestContext;
 const Jev = globalThis.TreadwayJev;
 const Fields = globalThis.TreadwayFields;
@@ -26,7 +27,12 @@ let personaWorkQueue = Promise.resolve();
 // After worker suspension an existing document has partial observation coverage.
 const tabActivities = new Map();
 const websocketStore = TreadwayWebSocketStore.createStore();
-const websocketCapture = new TreadwayWebSocketCapture.WebSocketCapture({ store: websocketStore,
+const httpStore = TreadwayHttpStore.createStore();
+const httpCapture = new TreadwayHttpCapture.HttpCapture({store: httpStore, onGap: async gap => {
+  await updateJourneys(state => {if (state.journey) appendEvent(state.journey, {type: 'http_capture_gap', ...gap});});
+  notifyPanel({level: 'warning', text: 'HTTP capture gap: ' + gap.reason.replaceAll('_', ' ')});
+}});
+const websocketCapture = new TreadwayWebSocketCapture.WebSocketCapture({ store: websocketStore, httpCapture,
   onGap: async gap => {
     await updateJourneys(state => {
       const journey = journalFor(state, gap.run);
@@ -35,8 +41,10 @@ const websocketCapture = new TreadwayWebSocketCapture.WebSocketCapture({ store: 
     notifyPanel({ level: 'warning', text: 'WebSocket capture gap: ' + gap.reason.replaceAll('_', ' ') });
   } });
 const websocketRecovery = chrome.storage.session.get('journey').then(async ({ journey }) => {
-  if (journey?.contextStatus === 'active' && journey.webSocketCapture?.enabled) {
-    await websocketCapture.start(journey.contextFields.run, journey.startedAt, journey.currentStepId, { recovering: true });
+  if (journey?.contextStatus === 'active' && (journey.webSocketCapture?.enabled || journey.httpCapture?.enabled)) {
+    await websocketCapture.start(journey.contextFields.run, journey.startedAt, journey.currentStepId,
+      {recovering: true, recordWebSockets: journey.webSocketCapture?.enabled !== false,
+       captureContext: {journey: journey.journey, declared_identity: journey.persona.label}});
   }
 }).catch(error => notifyPanel({ level: 'error', text: 'WebSocket observation could not resume: ' + error.message }));
 function activityForTab(tabId) {
@@ -179,7 +187,8 @@ function forExport(state, journey) {
     unresolved: (lastFill?.manual || []).map(({ binding, field, reason, required }) => ({ binding, field, reason, required })),
     expectedOutcomes: journey.events.filter(event => event.type === 'marker' && event.expectedOutcome)
       .map(({ eventId, stepId, expectedOutcome }) => ({ eventId, stepId, expectedOutcome })),
-    requestBodies: journey.safeyolo?.enabled === false ? 'not_captured_by_recorder' : 'retrieve_by_exact_safeyolo_request_id_and_check_retention' };
+    requestBodies: journey.httpCapture?.enabled ? 'local_browser_capture_check_httpCapture_for_bytes_and_gaps' :
+      journey.safeyolo?.enabled === false ? 'not_captured_by_recorder' : 'retrieve_by_exact_safeyolo_request_id_and_check_retention' };
   return TreadwayJournalStream.scrub(Object.assign({}, journey, { handoff, networkCapture: { pending,
     complete: Boolean(journey.stoppedAt) && pending.length === 0 &&
       !journey.events.some((event) => event.type === 'network_capture_incomplete') } }), [...exportKeys]);
@@ -313,6 +322,7 @@ function startJourney({ persona, journeyName }) {
         inputSignature: TreadwayPersonaManager.inputSignature(persona), profile: TreadwayPersonaManager.semanticContext(persona) }],
       startedAt: startedAt.toISOString(), contextStatus: 'declaring', currentStepId: 'step-0',
       nextStep: 0, revision: 0, recordSecrets: settings.recordSecrets, events: [],
+      httpCapture: {enabled: true, schema: 'treadway.http-capture/1'},
       webSocketCapture: { enabled: settings.captureWebSockets !== false, status: 'not_started', eventCount: 0, messageCount: 0, gapCount: 0 },
     };
     // An uncertain declaration is recoverable with Stop; a second Start never
@@ -334,8 +344,10 @@ function startJourney({ persona, journeyName }) {
       });
       throw error;
     }
-    if (journey.webSocketCapture.enabled) {
-      await websocketCapture.start(context.fields.run, journey.startedAt, journey.currentStepId);
+    if (journey.webSocketCapture.enabled || journey.httpCapture.enabled) {
+      await websocketCapture.start(context.fields.run, journey.startedAt, journey.currentStepId,
+        {recordWebSockets: journey.webSocketCapture.enabled,
+         captureContext: {journey: journey.journey, declared_identity: journey.persona.label}});
       const summary = await websocketCapture.summary();
       await updateJourneys(state => { state.journey.webSocketCapture = summary; });
     }
@@ -363,7 +375,8 @@ function stopJourney() {
       state.journey.captureStoppedAt = new Date().toISOString();
     });
     const stoppingJourney = (await chrome.storage.session.get('journey')).journey;
-    const websocketSummary = websocketCapture.run === stoppingJourney.contextFields.run && stoppingJourney.webSocketCapture?.enabled ?
+    const websocketSummary = websocketCapture.run === stoppingJourney.contextFields.run &&
+      (stoppingJourney.webSocketCapture?.enabled || stoppingJourney.httpCapture?.enabled) ?
       await websocketCapture.stop() : null;
     if (websocketSummary) await updateJourneys(state => { state.journey.webSocketCapture = websocketSummary; });
     const drains = await broadcastRecording(false, settings.recordSecrets);
@@ -580,6 +593,7 @@ function recordRedirect(details) {
 }
 function listen(event, handler, extra) {
   event.addListener((details) => {
+    if (Network.isRecorderTraffic(details, chrome.runtime.id)) return;
     handler(details).catch((error) => notifyPanel({ level: 'error', text: 'Recording journal: ' + error.message }));
   }, { urls: ['<all_urls>'] }, ...(extra ? [extra] : []));
 }
@@ -841,6 +855,8 @@ async function readJournalPage(options = {}) {
 }
 // Only an attached, owned extension worker can call this global through CDP.
 globalThis.treadwayReadJournal = readJournalPage;
+// Raw HTTP pairs deliberately bypass UI-journal/API-key scrubbing.
+globalThis.treadwayReadHttpPairs = options => httpStore.read(options);
 globalThis.treadwayJournalStreamError = async (error) => {
   await chrome.storage.session.set({ liveStream: { state: 'error', lastReadAt: new Date().toISOString(), error: String(error).slice(0, 300) } });
   notifyPanel({ refreshLiveStream: true });
@@ -867,6 +883,7 @@ const handlers = {
     const state = await chrome.storage.session.get(['journey', 'finished', 'requests', 'liveStream', 'preparation']);
     state.requests = state.requests || {};
     const journey = state.journey || state.finished;
+    const httpSummary = journey?.httpCapture?.enabled ? await httpStore.summary().catch(() => ({unavailable: true})) : null;
     const page = [...(journey?.events || [])].reverse().find(event => event.contentVersion);
     let websocketSummary = null;
     if (journey?.webSocketCapture?.enabled) {
@@ -878,7 +895,7 @@ const handlers = {
       if (value && record.webSocketCapture?.enabled) value.webSocketCapture = TreadwayWebSocketStore.mergeSummary(record, websocketSummary);
       return value;
     };
-    return { journey: exported(state.journey), finished: exported(state.finished), preparation: state.preparation || null, liveStream: state.liveStream || null, fillBusy: Boolean(fillInProgress || completionInProgress),
+    return { journey: exported(state.journey), finished: exported(state.finished), httpCapture: httpSummary, preparation: state.preparation || null, liveStream: state.liveStream || null, fillBusy: Boolean(fillInProgress || completionInProgress),
       runtime: { version: chrome.runtime.getManifest().version, ready: true, contentVersion: page?.contentVersion || null,
         contentReady: page ? page.contentVersion === chrome.runtime.getManifest().version : null },
       pendingRequests: journey ? pendingRequests(state, journey.contextFields.run).length : 0 };

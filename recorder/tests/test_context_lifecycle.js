@@ -15,7 +15,7 @@ test('standalone recording starts, journals and stops without SafeYolo requests 
   const stopped = await h.command({ kind: 'stop' });
   assert.ok(stopped.finished.stoppedAt);
   assert.equal(h.calls.length, 0);
-  assert.equal(stopped.finished.handoff.requestBodies, 'not_captured_by_recorder');
+  assert.equal(stopped.finished.handoff.requestBodies, 'local_browser_capture_check_httpCapture_for_bytes_and_gaps');
 });
 
 test('granted context lease schedules automatic extension until stop clears the alarm', async () => {

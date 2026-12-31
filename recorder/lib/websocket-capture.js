@@ -2,7 +2,8 @@
 (function (root) {
   'use strict';
   class WebSocketCapture {
-    constructor({ chrome = root.chrome, store, onGap = () => undefined } = {}) {
+    constructor({ chrome = root.chrome, store, httpCapture = null, onGap = () => undefined } = {}) {
+      this.httpCapture = httpCapture;
       this.chrome = chrome; this.store = store; this.onGap = onGap;
       this.active = false; this.run = null; this.stepId = null; this.queue = Promise.resolve();
       this.targets = new Map(); this.attaching = new Map(); this.initializing = new Set(); this.connections = new Set();
@@ -15,7 +16,8 @@
         this.excluded.add(source.tabId);
         if (reason !== 'target_closed') {
           const run = this.run;
-          this.enqueue(() => this.store.exclude(run, source.tabId));
+          if (this.recordWebSockets) this.enqueue(() => this.store.exclude(run, source.tabId));
+          else this.chrome.storage?.session.set({httpObserverExcluded: {run, tabs: [...this.excluded]}});
           this.gap('debugger_detached', { tabId: source.tabId, detachReason: reason });
         }
       });
@@ -39,11 +41,14 @@
     }
     gap(reason, details = {}, run = this.run) {
       const gap = { run, reason, ...details, at: new Date().toISOString() };
+      if (!this.recordWebSockets && this.httpCapture) {Promise.resolve(this.httpCapture.onGap(gap)).catch(() => undefined); return;}
       this.enqueue(async () => { await this.store.gap(run, gap); await this.onGap(gap); }, run);
     }
     async configure(source, run = this.run) {
       if (!this.active || this.run !== run) return;
-      await this.chrome.debugger.sendCommand(source, 'Network.enable');
+      await this.chrome.debugger.sendCommand(source, 'Network.enable', this.httpCapture ? {
+        maxTotalBufferSize: 256 * 1024 * 1024, maxResourceBufferSize: 64 * 1024 * 1024, maxPostDataSize: 64 * 1024 * 1024,
+      } : undefined);
       if (!this.active || this.run !== run) return;
       try {
         await this.chrome.debugger.sendCommand(source, 'Target.setAutoAttach', {
@@ -106,7 +111,8 @@
         this.controls.add(task);
         return;
       }
-      if (!method.startsWith('Network.webSocket')) return;
+      this.httpCapture?.event(source, method, params, this.stepId);
+      if (!this.recordWebSockets || !method.startsWith('Network.webSocket')) return;
       const row = { run: this.run, tabId: source.tabId, sessionId: source.sessionId || '',
         ...(source.targetId ? { targetId: source.targetId } : {}), method, params,
         receivedAt: new Date().toISOString(), stepId: this.stepId };
@@ -120,12 +126,18 @@
       }
       if (method === 'Network.webSocketClosed') this.connections.delete(key);
     }
-    async start(run, startedAt, stepId, { recovering = false } = {}) {
+    async start(run, startedAt, stepId, { recovering = false, recordWebSockets = true, captureContext = {} } = {}) {
+      this.recordWebSockets = recordWebSockets; this.httpCapture?.start(run, captureContext);
       this.run = run; this.stepId = stepId; this.failures = []; this.connections.clear();
       this.excluded.clear();
       try {
-        const saved = await this.store.start(run, startedAt);
-        if (recovering) this.excluded = new Set(saved.excludedTabs || []);
+        if (recordWebSockets) {
+          const saved = await this.store.start(run, startedAt);
+          if (recovering) this.excluded = new Set(saved.excludedTabs || []);
+        } else if (recovering) {
+          const saved = await this.chrome.storage?.session.get('httpObserverExcluded');
+          if (saved?.httpObserverExcluded?.run === run) this.excluded = new Set(saved.httpObserverExcluded.tabs || []);
+        }
       }
       catch (error) { await this.storageFailure(error); }
       this.active = true;
@@ -140,18 +152,21 @@
       this.active = false; // No message arriving after Stop enters the recording.
       await Promise.allSettled([...this.attaching.values()]);
       await Promise.allSettled([...this.controls]);
+      await this.httpCapture?.stop();
       const tabs = [...this.targets.keys()]; this.targets.clear();
       await Promise.all(tabs.map(tabId => this.chrome.debugger.detach({ tabId }).catch(error => {
         this.gap('debugger_detach_failed', { tabId, error: error.message });
       })));
       await this.queue;
-      await this.enqueue(() => this.store.stop(this.run, new Date().toISOString()));
+      if (this.recordWebSockets) await this.enqueue(() => this.store.stop(this.run, new Date().toISOString()));
       return this.summary();
     }
     async summary() {
+      if (!this.recordWebSockets) return {enabled: false, status: 'not_started', eventCount: 0, messageCount: 0, gapCount: 0};
       let summary;
       try { summary = await this.store.summary(this.run); } catch (_) {}
       return { ...(summary || { run: this.run, enabled: true, status: this.active ? 'recording' : 'stopped', eventCount: 0, messageCount: 0, gaps: [] }),
+        enabled: this.recordWebSockets,
         ...(this.failures.length ? { storageFailures: [...this.failures], complete: false } : {}) };
     }
   }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { connectOwnedWorker } from './lib/owned-worker.mjs';
+import {openHttpOutput} from './lib/http-output.mjs';
 
 export async function openJournalOutput(file) {
   fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true, mode: 0o700 });
@@ -90,7 +91,7 @@ export async function openJournalOutput(file) {
   } catch (error) { if (fd !== undefined) fs.closeSync(fd); fs.unlinkSync(lock); throw error; }
 }
 
-export async function streamJournal(sessionFile, output, { extensionId, interval = 1000, duration = 28800, limit = 200, signal } = {}) {
+export async function streamJournal(sessionFile, output, { extensionId, httpOutput, interval = 1000, duration = 28800, limit = 200, signal } = {}) {
   if (!Number.isFinite(interval) || interval < 100 || !Number.isFinite(duration) || duration <= 0 || duration > 28800) throw new Error('Invalid stream timing');
   const writer = await openJournalOutput(output); let worker; let written = 0;
   const statusFile = output + '.status.json';
@@ -101,13 +102,20 @@ export async function streamJournal(sessionFile, output, { extensionId, interval
   try {
     worker = await connectOwnedWorker(sessionFile, extensionId);
     writer.bind({ generation: worker.generation, extensionId: worker.extensionId });
+    const http = httpOutput ? openHttpOutput(httpOutput, {generation: worker.generation, extensionId: worker.extensionId}) : null;
     const deadline = Date.now() + duration * 1000;
     do {
       const options = { cursors: writer.cursors, limit, output: path.basename(output) };
       const page = await worker.evaluate('globalThis.treadwayReadJournal(' + JSON.stringify(options) + ')');
       written += writer.append(page);
+      let httpPending = false;
+      if (http) {
+        const pairs = await worker.evaluate('globalThis.treadwayReadHttpPairs(' + JSON.stringify({after: http.cursor, limit: 20}) + ')');
+        http.append(pairs);
+        httpPending = pairs.next < pairs.lastSequence;
+      }
       status({ state: 'connected', generation: worker.generation, extensionId: worker.extensionId, cursors: writer.cursors });
-      if (page.events.length < limit) await new Promise(resolve => {
+      if (page.events.length < limit && !httpPending) await new Promise(resolve => {
         const finish = () => { signal?.removeEventListener('abort', finish); clearTimeout(timer); resolve(); };
         const timer = setTimeout(finish, interval);
         signal?.addEventListener('abort', finish, { once: true });
@@ -123,11 +131,11 @@ export async function streamJournal(sessionFile, output, { extensionId, interval
   } finally { try { await worker?.close(); } finally { writer.close(); } }
 }
 if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1]))) {
-  const [session, output, extensionId, seconds] = process.argv.slice(2);
+  const [session, output, extensionId, seconds, httpOutput] = process.argv.slice(2);
   const controller = new AbortController();
   process.once('SIGINT', () => controller.abort()); process.once('SIGTERM', () => controller.abort());
   try {
     if (!session || !output) throw new Error('Usage: node recorder/stream.mjs SESSION_JSON OUTPUT_JSONL [EXTENSION_ID] [SECONDS]');
-    console.log(JSON.stringify(await streamJournal(session, output, { extensionId, duration: Number(seconds || 28800), signal: controller.signal })));
+    console.log(JSON.stringify(await streamJournal(session, output, { extensionId, httpOutput, duration: Number(seconds || 28800), signal: controller.signal })));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
