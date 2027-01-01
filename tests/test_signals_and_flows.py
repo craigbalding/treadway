@@ -380,3 +380,34 @@ def test_auto_csrf_origin_and_bearer_refresh_revocation():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_infer_route_signal_does_not_classify_4xx_5xx_html_error_pages_as_frontend_html():
+    """Tomcat/Spring/nginx 400/401/403/404/500 HTML error pages must stay server_api, while 200 HTML stays frontend_html."""
+    for status in (400, 401, 403, 404, 500):
+        sig = infer_route_signal(
+            '/cells',
+            denied_obs={
+                'status': status,
+                'headers': {'content-type': 'text/html;charset=utf-8'},
+                'body': f'<!doctype html><html><head><title>HTTP Status {status}</title></head><body><h1>Error {status}</h1></body></html>',
+            },
+        )
+        assert sig.layer == 'server_api', f'HTTP {status} HTML error page misclassified as {sig.layer}'
+
+    # Real 200 HTML page (+ 403 HTML denial) still classifies as frontend_html
+    spa_sig = infer_route_signal(
+        '/app',
+        allowed_obs={'status': 200, 'headers': {'content-type': 'text/html'}, 'body': '<html><body><div id="root"></div></body></html>'},
+        denied_obs={'status': 403, 'headers': {'content-type': 'text/html'}, 'body': '<html><body>Forbidden</body></html>'},
+    )
+    assert spa_sig.layer == 'frontend_html'
+
+    # 200 JSON allowed + 403 HTML denial -> server_api
+    api_sig = infer_route_signal(
+        '/api/orders',
+        allowed_obs={'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"id":1}'},
+        denied_obs={'status': 403, 'headers': {'content-type': 'text/html'}, 'body': '<html><body>403 Forbidden</body></html>'},
+    )
+    assert api_sig.layer == 'server_api'
+

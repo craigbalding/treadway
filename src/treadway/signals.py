@@ -471,11 +471,22 @@ def infer_route_signal(
     fp_deny = fingerprint_response(denied_obs) if denied_obs is not None else None
     fp_mal = fingerprint_response(malformed_obs) if malformed_obs is not None else None
 
-    # Determine layer
+    # Determine layer.
+    # HTTP 4xx/5xx HTML responses (Tomcat/Spring/nginx/Apache/Cloudflare error pages)
+    # are server/container error pages, never evidence of a frontend HTML app layer.
+    def _is_frontend_html_fp(fp: ResponseFingerprint) -> bool:
+        if fp.envelope_family == 'rsc_stream':
+            return True
+        return bool(fp.is_html and fp.status is not None and 200 <= fp.status < 400)
+
     all_fps = [fp for fp in (fp_allow, fp_deny) if fp is not None]
     if all_fps and all(fp.envelope_family == 'static_asset' for fp in all_fps):
         layer = 'static_asset'
-    elif all_fps and all(fp.is_html or fp.envelope_family == 'rsc_stream' for fp in all_fps):
+    elif (
+        all_fps
+        and any(_is_frontend_html_fp(fp) for fp in all_fps)
+        and all(fp.is_html or fp.envelope_family == 'rsc_stream' for fp in all_fps)
+    ):
         layer = 'frontend_html'
     else:
         layer = 'server_api'
