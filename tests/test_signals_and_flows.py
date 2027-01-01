@@ -558,3 +558,88 @@ def test_calibrate_mount_profile_self_profile_read_write_and_classify_outcome():
         srv.shutdown()
         srv.server_close()
 
+
+def test_infer_route_signal_does_not_synthesize_bogus_envelope_allowed_from_401_error_body():
+    """REST endpoints returning bare JSON arrays/objects on 200 must never get a bogus
+    /status=='ok', /success==true, or /code==0 allowed predicate just because 401/403
+    error handlers emit {"status":"unauthorized"}, {"success":false}, or {"code":401}."""
+    list_200 = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '[{"id": 1, "name": "Alpha"}, {"id": 2, "name": "Beta"}]',
+    }
+    geojson_200 = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"type": "FeatureCollection", "features": []}',
+    }
+    domain_status_200 = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"id": 42, "status": "pending"}',
+    }
+
+    # 1. status_flag on 401 + bare list 200 (the /cells regression!)
+    deny_status_401 = {
+        'status': 401,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"status": "unauthorized", "message": "Missing bearer token"}',
+    }
+    sig_list = infer_route_signal('/items', allowed_obs=list_200, denied_obs=deny_status_401)
+    assert sig_list.allowed.matches(list_200) is True
+    assert sig_list.allowed.matches(geojson_200) is True
+    assert sig_list.allowed.matches(deny_status_401) is False
+    assert sig_list.denied.matches(deny_status_401) is True
+    assert all(p.kind != 'json_ptr' for p in sig_list.allowed.all_of)
+
+    # Domain field "status": "pending" must not be mistaken for an envelope "status": "ok"
+    sig_domain = infer_route_signal('/orders', allowed_obs=domain_status_200, denied_obs=deny_status_401)
+    assert sig_domain.allowed.matches(domain_status_200) is True
+    assert sig_domain.allowed.matches({'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"id":43,"status":"delivered"}'}) is True
+    assert all(p.kind != 'json_ptr' for p in sig_domain.allowed.all_of)
+
+    # 2. success_flag on 401 + bare list 200
+    deny_sf_401 = {
+        'status': 401,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"success": false, "error": "Unauthorized"}',
+    }
+    sig_sf = infer_route_signal('/items', allowed_obs=list_200, denied_obs=deny_sf_401)
+    assert sig_sf.allowed.matches(list_200) is True
+    assert sig_sf.denied.matches(deny_sf_401) is True
+    assert all(p.kind != 'json_ptr' for p in sig_sf.allowed.all_of)
+
+    # 3. code_envelope on 401 + bare list 200
+    deny_code_401 = {
+        'status': 401,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"code": 401, "message": "Unauthorized"}',
+    }
+    sig_code = infer_route_signal('/items', allowed_obs=list_200, denied_obs=deny_code_401)
+    assert sig_code.allowed.matches(list_200) is True
+    assert sig_code.denied.matches(deny_code_401) is True
+    assert all(p.kind != 'json_ptr' for p in sig_code.allowed.all_of)
+
+    # 4. denied_obs-only 401 {"status":"unauthorized"} must NOT assume 200 responses have /status=="ok"
+    sig_deny_only = infer_route_signal('/items', denied_obs=deny_status_401)
+    assert sig_deny_only.allowed.matches(list_200) is True
+    assert sig_deny_only.denied.matches(deny_status_401) is True
+
+    # 5. Genuine soft-200 status_flag API STILL synthesizes /status == "ok"
+    ok_sf_200 = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"status": "ok", "records": [1, 2]}',
+    }
+    deny_sf_200 = {
+        'status': 200,
+        'headers': {'content-type': 'application/json'},
+        'body': '{"status": "denied", "message": "Forbidden"}',
+    }
+    sig_genuine = infer_route_signal('/legacy', allowed_obs=ok_sf_200, denied_obs=deny_sf_200)
+    assert sig_genuine.allowed.matches(ok_sf_200) is True
+    assert sig_genuine.allowed.matches(deny_sf_200) is False
+    assert sig_genuine.denied.matches(deny_sf_200) is True
+    assert any(p.kind == 'json_ptr' and p.params.get('pointer') == '/status' for p in sig_genuine.allowed.all_of)
+
+

@@ -39,6 +39,7 @@ _NOISE_JSON_KEYS = frozenset({
     'eventId', 'event_id', 'receivedAt', 'received_at', 'traceId', 'trace_id',
 })
 _OPAQUE_ACK_KEYS = frozenset({'ok', 'status', 'accepted', 'queued', 'message'}) | _NOISE_JSON_KEYS
+_ALLOW_STATUS_VALUES = frozenset({'ok', 'success', 'succeeded', 'pass', 'accepted'})
 _DENY_STATUS_VALUES = frozenset({'error', 'denied', 'forbidden', 'unauthorized', 'failed', 'fail'})
 _CODE_ENVELOPE_KEYS = ('code', 'responseCode', 'errorCode', 'resultCode')
 _CODE_COMPANION_KEYS = frozenset({'msg', 'message', 'responseText', 'statusText', 'error', 'data'})
@@ -835,20 +836,38 @@ def infer_route_signal(
         elif fp_mal.status in {401, 403}:
             mw_order = 'authz_before_validation'
 
-    # Dialect-specific matcher synthesis (verified against allowed_obs vs denied_obs!)
+    def _standard_rest_allowed() -> SignalMatcher:
+        preds = [SignalPredicate('status', {'min': 200, 'max': 299})]
+        if layer == 'server_api':
+            preds.append(SignalPredicate('content_type', {'not_prefix': 'text/html'}))
+        return SignalMatcher(all_of=tuple(preds))
+
+    ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
+    ok_d, jd = _try_parse_json(_extract_obs(denied_obs)[3]) if denied_obs is not None else (False, None)
+    soft_2xx_deny = bool(fp_deny is not None and 200 <= fp_deny.status <= 299)
+
+    # Dialect-specific matcher synthesis (verified against allowed_obs vs denied_obs!).
+    # Never synthesize an envelope `allowed` predicate from a 401/403 JSON error handler
+    # when `allowed_obs` is bare REST JSON (e.g. a JSON list `[...]` or domain object)
+    # or when only a 401/403 `denied_obs` was seen without any 2xx envelope evidence.
     if fp_ref.envelope_family == 'graphql' or (fp_deny and fp_deny.envelope_family == 'graphql'):
-        allowed_preds = [
-            SignalPredicate('status', {'min': 200, 'max': 299}),
-            SignalPredicate('json_ptr', {'pointer': '/data', 'op': 'non_null'}),
-            SignalPredicate('json_ptr', {'pointer': '/errors', 'op': 'absent'}),
-        ]
-        # Narrow to specific GraphQL field when allowed_obs has a single non-null key under /data
-        if allowed_obs is not None:
-            ok_j, jdoc = _try_parse_json(_extract_obs(allowed_obs)[3])
-            if ok_j and isinstance(jdoc, dict) and isinstance(jdoc.get('data'), dict) and len(jdoc['data']) == 1:
-                field_name = next(iter(jdoc['data'].keys()))
+        has_gql_allow = (
+            (ok_a and isinstance(ja, dict) and 'data' in ja and ja.get('data') is not None and not ja.get('errors'))
+            or (allowed_obs is None and soft_2xx_deny)
+        )
+        if has_gql_allow:
+            allowed_preds = [
+                SignalPredicate('status', {'min': 200, 'max': 299}),
+                SignalPredicate('json_ptr', {'pointer': '/data', 'op': 'non_null'}),
+                SignalPredicate('json_ptr', {'pointer': '/errors', 'op': 'absent'}),
+            ]
+            # Narrow to specific GraphQL field when allowed_obs has a single non-null key under /data
+            if ok_a and isinstance(ja, dict) and isinstance(ja.get('data'), dict) and len(ja['data']) == 1:
+                field_name = next(iter(ja['data'].keys()))
                 allowed_preds.append(SignalPredicate('json_ptr', {'pointer': f'/data/{field_name}', 'op': 'non_null'}))
-        allowed_m = SignalMatcher(all_of=tuple(allowed_preds))
+            allowed_m = SignalMatcher(all_of=tuple(allowed_preds))
+        else:
+            allowed_m = _standard_rest_allowed()
         denied_m = SignalMatcher(any_of=(
             SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'FORBIDDEN'}),
             SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'UNAUTHENTICATED'}),
@@ -856,10 +875,17 @@ def infer_route_signal(
             SignalPredicate('status', {'in': [401, 403]}),
         ))
     elif fp_ref.envelope_family == 'success_flag' or (fp_deny and fp_deny.envelope_family == 'success_flag'):
-        allowed_m = SignalMatcher(all_of=(
-            SignalPredicate('status', {'min': 200, 'max': 299}),
-            SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': True}),
-        ))
+        has_sf_allow = (
+            (ok_a and isinstance(ja, dict) and ja.get('success') is True)
+            or (allowed_obs is None and soft_2xx_deny)
+        )
+        if has_sf_allow:
+            allowed_m = SignalMatcher(all_of=(
+                SignalPredicate('status', {'min': 200, 'max': 299}),
+                SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': True}),
+            ))
+        else:
+            allowed_m = _standard_rest_allowed()
         deny_any: list[SignalPredicate] = [
             SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': False}),
             SignalPredicate('status', {'in': [401, 403]}),
@@ -868,29 +894,52 @@ def infer_route_signal(
             deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
     elif fp_ref.envelope_family == 'code_envelope' or (fp_deny and fp_deny.envelope_family == 'code_envelope'):
-        ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
-        ok_d, jd = _try_parse_json(_extract_obs(denied_obs)[3]) if denied_obs is not None else (False, None)
         code_key = (
             (_find_code_envelope_key(ja) if (ok_a and isinstance(ja, dict)) else None)
             or (_find_code_envelope_key(jd) if (ok_d and isinstance(jd, dict)) else None)
             or 'code'
         )
-        ok_code = ja.get(code_key) if (ok_a and isinstance(ja, dict) and isinstance(ja.get(code_key), int)) else 0
-        allowed_m = SignalMatcher(all_of=(
-            SignalPredicate('status', {'min': 200, 'max': 299}),
-            SignalPredicate('json_ptr', {'pointer': f'/{code_key}', 'op': 'equals', 'value': ok_code}),
-        ))
+        allow_has_code = bool(
+            ok_a and isinstance(ja, dict)
+            and isinstance(ja.get(code_key), int)
+            and not isinstance(ja.get(code_key), bool)
+        )
+        if allow_has_code or (allowed_obs is None and soft_2xx_deny):
+            ok_code = ja.get(code_key) if allow_has_code else 0
+            allowed_m = SignalMatcher(all_of=(
+                SignalPredicate('status', {'min': 200, 'max': 299}),
+                SignalPredicate('json_ptr', {'pointer': f'/{code_key}', 'op': 'equals', 'value': ok_code}),
+            ))
+        else:
+            ok_code = 0
+            allowed_m = _standard_rest_allowed()
         deny_any = [SignalPredicate('status', {'in': [401, 403]})]
-        if ok_d and isinstance(jd, dict) and isinstance(jd.get(code_key), int) and jd.get(code_key) != ok_code:
+        if (
+            ok_d and isinstance(jd, dict)
+            and isinstance(jd.get(code_key), int)
+            and not isinstance(jd.get(code_key), bool)
+            and (not allow_has_code or jd.get(code_key) != ok_code)
+            and (soft_2xx_deny or allow_has_code)
+        ):
             deny_any.insert(0, SignalPredicate('json_ptr', {'pointer': f'/{code_key}', 'op': 'equals', 'value': jd[code_key]}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
     elif fp_ref.envelope_family == 'status_flag' or (fp_deny and fp_deny.envelope_family == 'status_flag'):
-        ok_a, ja = _try_parse_json(_extract_obs(allowed_obs)[3]) if allowed_obs is not None else (False, None)
-        ok_st = ja.get('status') if (ok_a and isinstance(ja, dict) and isinstance(ja.get('status'), str)) else 'ok'
-        allowed_m = SignalMatcher(all_of=(
-            SignalPredicate('status', {'min': 200, 'max': 299}),
-            SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': ok_st}),
-        ))
+        allow_st = (
+            ja.get('status')
+            if (
+                ok_a and isinstance(ja, dict)
+                and isinstance(ja.get('status'), str)
+                and ja['status'].strip().lower() in _ALLOW_STATUS_VALUES
+            )
+            else None
+        )
+        if allow_st is not None or (allowed_obs is None and soft_2xx_deny):
+            allowed_m = SignalMatcher(all_of=(
+                SignalPredicate('status', {'min': 200, 'max': 299}),
+                SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': allow_st or 'ok'}),
+            ))
+        else:
+            allowed_m = _standard_rest_allowed()
         deny_any = [SignalPredicate('status', {'in': [401, 403]})]
         for dv in ('error', 'denied', 'forbidden', 'unauthorized', 'failed'):
             deny_any.append(SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': dv}))
@@ -900,16 +949,23 @@ def infer_route_signal(
         denied_m = SignalMatcher(any_of=(SignalPredicate('status', {'in': [401, 403]}),))
     else:
         # Standard REST / soft-redirect / 200-HTML-login-page hybrid
-        allow_preds = [SignalPredicate('status', {'min': 200, 'max': 299})]
-        if layer == 'server_api':
-            allow_preds.append(SignalPredicate('content_type', {'not_prefix': 'text/html'}))
-        allowed_m = SignalMatcher(all_of=tuple(allow_preds))
+        allowed_m = _standard_rest_allowed()
         deny_any = [SignalPredicate('status', {'in': [401, 403]})]
         if fp_deny is not None and fp_deny.redirect_prefix:
             deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
         if layer == 'server_api' and fp_deny is not None and fp_deny.is_html and 200 <= fp_deny.status <= 299:
             deny_any.append(SignalPredicate('content_type', {'prefix': 'text/html'}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
+
+    # Invariant: a synthesized `allowed` matcher must never reject its own 2xx `allowed_obs`.
+    if (
+        allowed_obs is not None
+        and not opaque_constant
+        and fp_allow is not None
+        and 200 <= fp_allow.status <= 299
+        and not allowed_m.matches(allowed_obs)
+    ):
+        allowed_m = _standard_rest_allowed()
 
     return RouteSignal(
         mount_prefix=mount_prefix,
