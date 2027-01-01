@@ -26,6 +26,12 @@ VALID_PREDICATE_KINDS = frozenset({
 })
 
 _HTML_RE = re.compile(r'^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)', re.IGNORECASE)
+_SPA_APP_SHELL_RE = re.compile(
+    r'(?:\bid\s*=\s*["\'](?:__next|__nuxt|___gatsby|root|app|svelte|ember-application)["\']'
+    r'|__NEXT_DATA__|__NUXT__|data-reactroot|ng-version\s*=|data-sveltekit'
+    r'|/_next/static/|/_nuxt/)',
+    re.IGNORECASE,
+)
 _NOISE_JSON_KEYS = frozenset({
     'timestamp', 'ts', 'requestId', 'request_id', 'now', 'serverTime', 'date',
     'eventId', 'event_id', 'receivedAt', 'received_at', 'traceId', 'trace_id',
@@ -227,7 +233,12 @@ def fingerprint_response(obs: Any) -> ResponseFingerprint:
     elif _is_static_asset_ct(ct):
         family = 'static_asset'
     elif is_html:
-        family = 'html_page'
+        is_app_shell = (
+            bool(_SPA_APP_SHELL_RE.search(body_text[:16384]))
+            or any(k in ci for k in ('x-nextjs-page', 'x-nextjs-cache', 'x-nextjs-matched-path'))
+            or powered.lower() in {'next.js', 'nuxt'}
+        )
+        family = 'html_app_shell' if is_app_shell else 'html_page'
     else:
         family = 'other'
 
@@ -738,10 +749,12 @@ def infer_route_signal(
     fp_mal = fingerprint_response(malformed_obs) if malformed_obs is not None else None
 
     # Determine layer.
-    # HTTP 4xx/5xx HTML responses (Tomcat/Spring/nginx/Apache/Cloudflare error pages)
+    # Generic 4xx/5xx HTML responses (Tomcat/Spring/nginx/Apache/Cloudflare error pages)
     # are server/container error pages, never evidence of a frontend HTML app layer.
+    # By contrast, 2xx/3xx HTML or explicit SPA/SSR app shells (Next.js/Nuxt/React/Vue/Angular/Svelte
+    # even on 404) genuinely indicate a frontend HTML mount.
     def _is_frontend_html_fp(fp: ResponseFingerprint) -> bool:
-        if fp.envelope_family == 'rsc_stream':
+        if fp.envelope_family in {'rsc_stream', 'html_app_shell'}:
             return True
         return bool(fp.is_html and fp.status is not None and 200 <= fp.status < 400)
 

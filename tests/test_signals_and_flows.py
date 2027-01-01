@@ -411,6 +411,22 @@ def test_infer_route_signal_does_not_classify_4xx_5xx_html_error_pages_as_fronte
     )
     assert api_sig.layer == 'server_api'
 
+    # Genuine SPA/SSR 404 HTML shell (Next.js / React / Nuxt) still classifies as frontend_html!
+    spa_404 = infer_route_signal(
+        '/en/missing-page',
+        allowed_obs={
+            'status': 404,
+            'headers': {'content-type': 'text/html; charset=utf-8'},
+            'body': '<!doctype html><html><head><title>404</title></head><body><div id="__next">404</div></body></html>',
+        },
+        denied_obs={
+            'status': 404,
+            'headers': {'content-type': 'text/html; charset=utf-8'},
+            'body': '<!doctype html><html><head><title>404</title></head><body><div id="__next">404</div></body></html>',
+        },
+    )
+    assert spa_404.layer == 'frontend_html'
+
 
 def test_calibrate_mount_profile_self_profile_read_write_and_classify_outcome():
     """calibrate_mount_profile captures ffuf-style 404, URL parsing, validation_vs_auth_order, and reversible self-write."""
