@@ -415,6 +415,242 @@ def diff_json_observations(before: Any, after: Any, *, limit: int = 20) -> list[
 
 
 @dataclass(frozen=True)
+class NotFoundBaseline:
+    """ffuf-style calibrated 404 / soft-404 baseline signature for a mount prefix."""
+
+    status: int
+    content_type: str
+    is_html: bool
+    envelope_family: str
+    json_top_keys: tuple[str, ...] = ()
+    body_bytes: int = 0
+    word_count: int = 0
+    line_count: int = 0
+
+    def matches(
+        self,
+        obs: Any,
+        *,
+        length_tolerance_ratio: float = 0.20,
+        min_byte_delta: int = 48,
+    ) -> bool:
+        fp = fingerprint_response(obs)
+        if fp.status != self.status:
+            return False
+        if fp.is_html != self.is_html:
+            return False
+        if self.content_type and fp.content_type and fp.content_type != self.content_type:
+            return False
+        if self.envelope_family in {'rest_json', 'rfc7807', 'success_flag', 'code_envelope', 'status_flag', 'graphql'}:
+            if fp.envelope_family != self.envelope_family:
+                return False
+            if self.json_top_keys and fp.json_top_keys:
+                base_keys = set(self.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
+                obs_keys = set(fp.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
+                if base_keys and obs_keys and base_keys != obs_keys:
+                    return False
+            return True
+        _st, _ci, _pairs, body_text = _extract_obs(obs)
+        b_len = len(body_text.encode('utf-8', errors='replace'))
+        w_cnt = len(body_text.split())
+        l_cnt = body_text.count('\n') + (1 if body_text else 0)
+        byte_tol = max(min_byte_delta, int(self.body_bytes * length_tolerance_ratio))
+        word_tol = max(8, int(self.word_count * length_tolerance_ratio))
+        line_tol = max(3, int(self.line_count * length_tolerance_ratio))
+        return (
+            abs(b_len - self.body_bytes) <= byte_tol
+            or (abs(w_cnt - self.word_count) <= word_tol and abs(l_cnt - self.line_count) <= line_tol)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'status': self.status,
+            'content_type': self.content_type,
+            'is_html': self.is_html,
+            'envelope_family': self.envelope_family,
+            'json_top_keys': list(self.json_top_keys),
+            'body_bytes': self.body_bytes,
+            'word_count': self.word_count,
+            'line_count': self.line_count,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'NotFoundBaseline':
+        return cls(
+            status=int(data.get('status') or 0),
+            content_type=str(data.get('content_type') or ''),
+            is_html=bool(data.get('is_html')),
+            envelope_family=str(data.get('envelope_family') or 'other'),
+            json_top_keys=tuple(data.get('json_top_keys') or ()),
+            body_bytes=int(data.get('body_bytes') or 0),
+            word_count=int(data.get('word_count') or 0),
+            line_count=int(data.get('line_count') or 0),
+        )
+
+
+def build_not_found_baseline(obs: Any) -> NotFoundBaseline:
+    """Create a ``NotFoundBaseline`` from a calibrated random-path/ID observation."""
+    fp = fingerprint_response(obs)
+    _st, _ci, _pairs, body_text = _extract_obs(obs)
+    return NotFoundBaseline(
+        status=fp.status,
+        content_type=fp.content_type,
+        is_html=fp.is_html,
+        envelope_family=fp.envelope_family,
+        json_top_keys=fp.json_top_keys,
+        body_bytes=len(body_text.encode('utf-8', errors='replace')),
+        word_count=len(body_text.split()),
+        line_count=body_text.count('\n') + (1 if body_text else 0),
+    )
+
+
+@dataclass(frozen=True)
+class ValidationErrorSignature:
+    """Calibrated request-shape / validation error signature (container parse vs framework schema)."""
+
+    status: int
+    kind: str  # transport_html_error | rfc7807_validation | json_validation_error | text_validation_error
+    content_type: str
+    envelope_family: str
+    json_top_keys: tuple[str, ...] = ()
+
+    def matches(self, obs: Any) -> bool:
+        fp = fingerprint_response(obs)
+        if fp.status != self.status:
+            return False
+        if self.kind == 'transport_html_error':
+            return fp.is_html
+        if self.content_type and fp.content_type and fp.content_type != self.content_type:
+            return False
+        if self.envelope_family != fp.envelope_family:
+            return False
+        if self.json_top_keys and fp.json_top_keys:
+            base_keys = set(self.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
+            obs_keys = set(fp.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
+            if base_keys and obs_keys and base_keys != obs_keys:
+                return False
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'status': self.status,
+            'kind': self.kind,
+            'content_type': self.content_type,
+            'envelope_family': self.envelope_family,
+            'json_top_keys': list(self.json_top_keys),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'ValidationErrorSignature':
+        return cls(
+            status=int(data.get('status') or 0),
+            kind=str(data.get('kind') or 'text_validation_error'),
+            content_type=str(data.get('content_type') or ''),
+            envelope_family=str(data.get('envelope_family') or 'other'),
+            json_top_keys=tuple(data.get('json_top_keys') or ()),
+        )
+
+
+def build_validation_error_signature(obs: Any) -> ValidationErrorSignature | None:
+    """Extract a ``ValidationErrorSignature`` from a 400/415/422 observation (returns ``None`` otherwise)."""
+    fp = fingerprint_response(obs)
+    if fp.status not in {400, 415, 422}:
+        return None
+    if fp.is_html:
+        kind = 'transport_html_error'
+    elif fp.envelope_family == 'rfc7807':
+        kind = 'rfc7807_validation'
+    elif fp.envelope_family in {'rest_json', 'success_flag', 'code_envelope', 'status_flag', 'graphql'}:
+        kind = 'json_validation_error'
+    else:
+        kind = 'text_validation_error'
+    return ValidationErrorSignature(
+        status=fp.status,
+        kind=kind,
+        content_type=fp.content_type,
+        envelope_family=fp.envelope_family,
+        json_top_keys=fp.json_top_keys,
+    )
+
+
+@dataclass(frozen=True)
+class UrlParsingTraits:
+    """Calibrated mount-level URL parsing and routing traits."""
+
+    trailing_slash_equivalent: bool | None = None
+    double_slash_normalized: bool | None = None
+    method_not_allowed_status: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'trailing_slash_equivalent': self.trailing_slash_equivalent,
+            'double_slash_normalized': self.double_slash_normalized,
+            'method_not_allowed_status': self.method_not_allowed_status,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> 'UrlParsingTraits':
+        if not isinstance(data, Mapping):
+            return cls()
+        mna = data.get('method_not_allowed_status')
+        return cls(
+            trailing_slash_equivalent=(None if data.get('trailing_slash_equivalent') is None else bool(data.get('trailing_slash_equivalent'))),
+            double_slash_normalized=(None if data.get('double_slash_normalized') is None else bool(data.get('double_slash_normalized'))),
+            method_not_allowed_status=(int(mna) if isinstance(mna, int) and not isinstance(mna, bool) else None),
+        )
+
+
+@dataclass(frozen=True)
+class MountCalibration:
+    """Extended web/app framework behaviour calibration for a ``RouteSignal`` / mount prefix."""
+
+    not_found: NotFoundBaseline | None = None
+    validation_errors: tuple[ValidationErrorSignature, ...] = ()
+    read_validation_vs_auth: str = 'unknown'  # auth_before_validation | validation_before_auth | transport_parse_before_auth | unknown
+    write_validation_vs_auth: str = 'unknown'  # auth_before_validation | validation_before_auth | unknown
+    url_parsing: UrlParsingTraits = field(default_factory=UrlParsingTraits)
+    write_allowed_status: int | None = None
+    write_readback_immediate: bool | None = None
+    calibration_anchor: str = ''
+    evidence_refs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'not_found': (self.not_found.to_dict() if self.not_found is not None else None),
+            'validation_errors': [v.to_dict() for v in self.validation_errors],
+            'read_validation_vs_auth': self.read_validation_vs_auth,
+            'write_validation_vs_auth': self.write_validation_vs_auth,
+            'url_parsing': self.url_parsing.to_dict(),
+            'write_allowed_status': self.write_allowed_status,
+            'write_readback_immediate': self.write_readback_immediate,
+            'calibration_anchor': self.calibration_anchor,
+            'evidence_refs': list(self.evidence_refs),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> 'MountCalibration | None':
+        if not isinstance(data, Mapping):
+            return None
+        nf_raw = data.get('not_found')
+        was = data.get('write_allowed_status')
+        return cls(
+            not_found=(NotFoundBaseline.from_dict(nf_raw) if isinstance(nf_raw, Mapping) else None),
+            validation_errors=tuple(
+                ValidationErrorSignature.from_dict(v)
+                for v in (data.get('validation_errors') or ())
+                if isinstance(v, Mapping)
+            ),
+            read_validation_vs_auth=str(data.get('read_validation_vs_auth') or 'unknown'),
+            write_validation_vs_auth=str(data.get('write_validation_vs_auth') or 'unknown'),
+            url_parsing=UrlParsingTraits.from_dict(data.get('url_parsing')),
+            write_allowed_status=(int(was) if isinstance(was, int) and not isinstance(was, bool) else None),
+            write_readback_immediate=(None if data.get('write_readback_immediate') is None else bool(data.get('write_readback_immediate'))),
+            calibration_anchor=str(data.get('calibration_anchor') or ''),
+            evidence_refs=tuple(str(x) for x in (data.get('evidence_refs') or ()) if x),
+        )
+
+
+@dataclass(frozen=True)
 class RouteSignal:
     """Resolved dialect & outcome signal specification for a route or mount."""
 
@@ -426,9 +662,10 @@ class RouteSignal:
     opaque_constant: bool = False
     middleware_order: str = 'unknown'  # authz_before_validation | validation_before_authz | unknown
     source: str = 'inferred'
+    calibration: MountCalibration | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             'mount_prefix': self.mount_prefix,
             'layer': self.layer,
             'fingerprint': self.fingerprint.to_dict(),
@@ -438,6 +675,9 @@ class RouteSignal:
             'middleware_order': self.middleware_order,
             'source': self.source,
         }
+        if self.calibration is not None:
+            out['calibration'] = self.calibration.to_dict()
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> 'RouteSignal':
@@ -450,7 +690,33 @@ class RouteSignal:
             opaque_constant=bool(data.get('opaque_constant')),
             middleware_order=str(data.get('middleware_order') or 'unknown'),
             source=str(data.get('source') or 'inferred'),
+            calibration=MountCalibration.from_dict(data.get('calibration')),
         )
+
+
+def classify_response_outcome(obs: Any, signal: RouteSignal) -> str:
+    """Classify one HTTP observation deterministically against a calibrated ``RouteSignal``.
+
+    Returns one of ``'allowed'``, ``'denied'``, ``'validation_error'``, ``'not_found'``, or ``'unknown'``.
+    """
+    fp = fingerprint_response(obs)
+    cal = signal.calibration
+    if cal is not None:
+        if any(vs.matches(obs) for vs in cal.validation_errors):
+            return 'validation_error'
+        if cal.not_found is not None and cal.not_found.matches(obs):
+            # A soft-404 (status 200 HTML/JSON) must be classified as not_found before generic status 2xx allowed!
+            if not (signal.denied.matches(obs) and fp.status in {401, 403}):
+                return 'not_found'
+    if fp.status in {400, 415, 422}:
+        return 'validation_error'
+    if signal.denied.matches(obs):
+        return 'denied'
+    if signal.allowed.matches(obs):
+        return 'allowed'
+    if fp.status == 404:
+        return 'not_found'
+    return 'unknown'
 
 
 def infer_route_signal(
@@ -656,3 +922,198 @@ def _default_mount_prefix(path: str) -> str:
     if len(segs) == 1:
         return '/' + segs[0]
     return '/' + '/'.join(segs[:2])
+
+
+def _toggle_slash_path(path: str) -> str:
+    parsed = urlsplit(path or '/')
+    raw_p = parsed.path or '/'
+    if raw_p == '/':
+        new_p = '/.'
+    elif raw_p.endswith('/'):
+        new_p = raw_p.rstrip('/') or '/'
+    else:
+        new_p = raw_p + '/'
+    return f'{new_p}?{parsed.query}' if parsed.query else new_p
+
+
+def _obs_req_id(obs: Any) -> str:
+    if obs is None:
+        return ''
+    rid = getattr(obs, 'request_id', '') or ''
+    if rid:
+        return str(rid)
+    hdrs = getattr(obs, 'headers', ()) or ()
+    pairs = hdrs.items() if isinstance(hdrs, Mapping) else hdrs
+    for k, v in pairs:
+        if str(k).lower() == 'x-safeyolo-request-id' and v:
+            return str(v)
+    return ''
+
+
+def calibrate_mount_profile(
+    read_path: str,
+    *,
+    mount_prefix: str | None = None,
+    authorized_session: Any = None,
+    unauth_session: Any = None,
+    not_found_path: str | None = None,
+    malformed_read_path: str | None = None,
+    write_path: str | None = None,
+    write_method: str = 'PATCH',
+    write_field_name: str = '',
+    original_value_getter: Any = None,
+    canary_value: Any = None,
+    malformed_write_body: Any = None,
+    anchor_kind: str = 'safe_read',
+    headers: Mapping[str, str] | None = None,
+) -> tuple[RouteSignal, dict[str, Any]]:
+    """Calibrate a mount's full ``RouteSignal`` + ``MountCalibration`` safely.
+
+    Preferred anchor: the authenticated actor's own profile (``/me``) read + harmless
+    reversible self-write (e.g. ``middle_name`` / ``display_name`` / ``bio`` via
+    ``run_mutation_canary``), falling back cleanly to a safe read-only collection route
+    on M2M/headless APIs without a user profile endpoint.
+    """
+    prefix = mount_prefix or _default_mount_prefix(read_path)
+    eff_hdrs = dict(headers) if headers else None
+    obs_map: dict[str, Any] = {}
+    ev_refs: list[str] = []
+
+    def _rec(key: str, obs: Any) -> Any:
+        obs_map[key] = obs
+        rid = _obs_req_id(obs)
+        if rid and rid not in ev_refs:
+            ev_refs.append(rid)
+        return obs
+
+    # 1. Read allowed + denied baseline
+    allowed_obs = _rec('read_allowed', authorized_session.request(read_path, method='GET', headers=eff_hdrs)) if authorized_session is not None else None
+    denied_obs = _rec('read_denied', unauth_session.request(read_path, method='GET', headers=eff_hdrs)) if unauth_session is not None else None
+
+    # 2. ffuf-style 404 / soft-404 baseline
+    nf_baseline: NotFoundBaseline | None = None
+    nf_target = not_found_path or f"{prefix.rstrip('/')}/__proofspot_nonexistent_7c9a4e21__"
+    nf_sess = authorized_session or unauth_session
+    if nf_sess is not None:
+        nf_obs = _rec('not_found', nf_sess.request(nf_target, method='GET', headers=eff_hdrs))
+        nf_baseline = build_not_found_baseline(nf_obs)
+
+    # 3. URL parsing calibration (trailing slash equivalence)
+    ts_equiv: bool | None = None
+    if authorized_session is not None and allowed_obs is not None:
+        alt_path = _toggle_slash_path(read_path)
+        ts_obs = _rec('trailing_slash', authorized_session.request(alt_path, method='GET', headers=eff_hdrs))
+        a_st = _extract_obs(allowed_obs)[0]
+        t_st = _extract_obs(ts_obs)[0]
+        ts_equiv = (a_st == t_st) and (not observations_differ(allowed_obs, ts_obs))
+
+    # 4. Read validation_vs_auth_order + ValidationErrorSignature
+    val_sigs: list[ValidationErrorSignature] = []
+
+    def _add_val_sig(obs: Any) -> None:
+        vs = build_validation_error_signature(obs)
+        if vs is not None and vs not in val_sigs:
+            val_sigs.append(vs)
+
+    read_order = 'unknown'
+    mal_read_unauth = None
+    mal_read_auth = None
+    if malformed_read_path:
+        if unauth_session is not None:
+            mal_read_unauth = _rec('malformed_read_unauth', unauth_session.request(malformed_read_path, method='GET', headers=eff_hdrs))
+            _add_val_sig(mal_read_unauth)
+        if authorized_session is not None:
+            mal_read_auth = _rec('malformed_read_auth', authorized_session.request(malformed_read_path, method='GET', headers=eff_hdrs))
+            _add_val_sig(mal_read_auth)
+        u_fp = fingerprint_response(mal_read_unauth) if mal_read_unauth is not None else None
+        a_fp = fingerprint_response(mal_read_auth) if mal_read_auth is not None else None
+        if u_fp is not None:
+            if u_fp.status in {400, 415, 422}:
+                read_order = 'transport_parse_before_auth' if u_fp.is_html else 'validation_before_auth'
+            elif u_fp.status in {401, 403}:
+                if a_fp is None or a_fp.status in {400, 415, 422}:
+                    read_order = 'auth_before_validation'
+
+    # 5. Optional harmless reversible self-profile write calibration + write validation_vs_auth_order
+    write_allowed_status: int | None = None
+    write_readback_immediate: bool | None = None
+    write_order = 'unknown'
+    if write_path and authorized_session is not None:
+        if write_field_name and original_value_getter is not None:
+            from .verification_flows import run_mutation_canary
+            canary_res = run_mutation_canary(
+                authorized_session,
+                read_path=read_path,
+                mutate_path=write_path,
+                field_name=write_field_name,
+                original_value_getter=original_value_getter,
+                canary_value=canary_value,
+                mutate_method=write_method,
+                headers=eff_hdrs,
+            )
+            obs_map['mutation_canary'] = canary_res
+            for rid in canary_res.evidence_refs:
+                if rid and rid not in ev_refs:
+                    ev_refs.append(rid)
+            ms = canary_res.details.get('mutate_status')
+            if isinstance(ms, int):
+                write_allowed_status = ms
+            if 'readback_immediate' in canary_res.details:
+                write_readback_immediate = bool(canary_res.details['readback_immediate'])
+
+        # Deliberately malformed write probe (auth vs unauth) -> write validation_error + write_validation_vs_auth
+        bad_body = (
+            malformed_write_body
+            if malformed_write_body is not None
+            else ({write_field_name: {'__invalid_type__': True}} if write_field_name else {'__proofspot_invalid_field__': {'nested': [1, 2, 3]}})
+        )
+        mal_w_unauth = None
+        mal_w_auth = None
+        if unauth_session is not None:
+            mal_w_unauth = _rec('malformed_write_unauth', unauth_session.request(write_path, method=write_method, body=bad_body, headers=eff_hdrs))
+            _add_val_sig(mal_w_unauth)
+        mal_w_auth = _rec('malformed_write_auth', authorized_session.request(write_path, method=write_method, body=bad_body, headers=eff_hdrs))
+        _add_val_sig(mal_w_auth)
+        wu_fp = fingerprint_response(mal_w_unauth) if mal_w_unauth is not None else None
+        wa_fp = fingerprint_response(mal_w_auth) if mal_w_auth is not None else None
+        if wu_fp is not None:
+            if wu_fp.status in {400, 415, 422}:
+                write_order = 'validation_before_auth'
+            elif wu_fp.status in {401, 403}:
+                if wa_fp is None or wa_fp.status in {400, 415, 422}:
+                    write_order = 'auth_before_validation'
+
+    base_sig = infer_route_signal(
+        prefix,
+        allowed_obs=allowed_obs,
+        denied_obs=denied_obs,
+        malformed_obs=(mal_read_unauth or mal_read_auth),
+        source='calibrated_mount_profile',
+    )
+    eff_mw = (
+        'validation_before_authz' if read_order in {'validation_before_auth', 'transport_parse_before_auth'}
+        else ('authz_before_validation' if read_order == 'auth_before_validation' else base_sig.middleware_order)
+    )
+    cal = MountCalibration(
+        not_found=nf_baseline,
+        validation_errors=tuple(val_sigs),
+        read_validation_vs_auth=read_order,
+        write_validation_vs_auth=write_order,
+        url_parsing=UrlParsingTraits(trailing_slash_equivalent=ts_equiv),
+        write_allowed_status=write_allowed_status,
+        write_readback_immediate=write_readback_immediate,
+        calibration_anchor=f'{anchor_kind}:{read_path}',
+        evidence_refs=tuple(ev_refs),
+    )
+    full_sig = RouteSignal(
+        mount_prefix=base_sig.mount_prefix,
+        layer=base_sig.layer,
+        fingerprint=base_sig.fingerprint,
+        allowed=base_sig.allowed,
+        denied=base_sig.denied,
+        opaque_constant=base_sig.opaque_constant,
+        middleware_order=eff_mw,
+        source='calibrated_mount_profile',
+        calibration=cal,
+    )
+    return full_sig, obs_map

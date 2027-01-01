@@ -411,3 +411,105 @@ def test_infer_route_signal_does_not_classify_4xx_5xx_html_error_pages_as_fronte
     )
     assert api_sig.layer == 'server_api'
 
+
+def test_calibrate_mount_profile_self_profile_read_write_and_classify_outcome():
+    """calibrate_mount_profile captures ffuf-style 404, URL parsing, validation_vs_auth_order, and reversible self-write."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+    from treadway.sessions import HttpSession
+    from treadway.signals import (
+        RouteSignal,
+        calibrate_mount_profile,
+        classify_response_outcome,
+    )
+
+    state = {'middle_name': 'Marie'}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, status: int, body: bytes, ct: str = 'application/json'):
+            self.send_response(status)
+            self.send_header('Content-Type', ct)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            auth = self.headers.get('Authorization', '')
+            # Simulate container URL parse 400 HTML before auth on literal braces
+            if '{' in self.path or '%7B' in self.path:
+                self._send(400, b'<!doctype html><html><title>HTTP Status 400</title><body>Bad Request</body></html>', 'text/html')
+                return
+            if self.path in {'/api/v1/me', '/api/v1/me/'}:
+                if auth != 'Bearer live-tok':
+                    self._send(401, json.dumps({'error': 'unauthorized'}).encode())
+                    return
+                self._send(200, json.dumps({'id': 'u1', 'middle_name': state['middle_name']}).encode())
+                return
+            self._send(404, json.dumps({'error': 'not_found', 'path': self.path}).encode())
+
+        def do_PATCH(self):
+            auth = self.headers.get('Authorization', '')
+            n = int(self.headers.get('Content-Length', '0') or '0')
+            raw = self.rfile.read(n) if n else b'{}'
+            if auth != 'Bearer live-tok':
+                self._send(401, json.dumps({'error': 'unauthorized'}).encode())
+                return
+            doc = json.loads(raw.decode('utf-8'))
+            val = doc.get('middle_name')
+            if not isinstance(val, str):
+                self._send(422, json.dumps({'errors': ['middle_name must be string']}).encode())
+                return
+            state['middle_name'] = val
+            self._send(200, json.dumps({'id': 'u1', 'middle_name': state['middle_name']}).encode())
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        origin = f'http://127.0.0.1:{port}'
+        auth_sess = HttpSession(actor='user_a', origin=origin, credential_headers=lambda: {'Authorization': 'Bearer live-tok'})
+        anon_sess = HttpSession(actor='anon', origin=origin)
+        sig, obs = calibrate_mount_profile(
+            '/api/v1/me',
+            mount_prefix='/api/v1',
+            authorized_session=auth_sess,
+            unauth_session=anon_sess,
+            malformed_read_path='/api/v1/items/%7Bid%7D',
+            write_path='/api/v1/me',
+            write_method='PATCH',
+            write_field_name='middle_name',
+            original_value_getter=lambda j: j['middle_name'],
+            canary_value='Marie-Test',
+            anchor_kind='self_profile',
+        )
+        assert sig.calibration is not None
+        cal = sig.calibration
+        assert cal.calibration_anchor == 'self_profile:/api/v1/me'
+        assert cal.not_found is not None and cal.not_found.status == 404
+        assert cal.url_parsing.trailing_slash_equivalent is True
+        assert cal.read_validation_vs_auth == 'transport_parse_before_auth'
+        assert cal.write_validation_vs_auth == 'auth_before_validation'
+        assert cal.write_allowed_status == 200
+        assert cal.write_readback_immediate is True
+        assert state['middle_name'] == 'Marie'  # Reverted cleanly!
+        kinds = {v.kind for v in cal.validation_errors}
+        assert 'transport_html_error' in kinds and 'json_validation_error' in kinds
+
+        # Outcome classifier distinguishes all 4 outcomes deterministically
+        assert classify_response_outcome(obs['read_allowed'], sig) == 'allowed'
+        assert classify_response_outcome(obs['read_denied'], sig) == 'denied'
+        assert classify_response_outcome(obs['malformed_write_auth'], sig) == 'validation_error'
+        assert classify_response_outcome({'status': 404, 'headers': {'content-type': 'application/json'}, 'body': '{"error":"not_found","path":"/api/v1/other"}'}, sig) == 'not_found'
+
+        # Round-trip JSON serialization preserves calibration identically
+        roundtrip = RouteSignal.from_dict(sig.to_dict())
+        assert roundtrip == sig
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
