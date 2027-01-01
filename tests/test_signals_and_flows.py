@@ -427,6 +427,35 @@ def test_infer_route_signal_does_not_classify_4xx_5xx_html_error_pages_as_fronte
     )
     assert spa_404.layer == 'frontend_html'
 
+    # 500 HTML error page containing <div id="app"> (or Next.js 500) must NOT classify as frontend_html!
+    err_500 = infer_route_signal(
+        '/api/crash',
+        denied_obs={
+            'status': 500,
+            'headers': {'content-type': 'text/html'},
+            'body': '<!doctype html><html><body><div id="__next">Internal Server Error</div></body></html>',
+        },
+    )
+    assert err_500.layer == 'server_api'
+
+    # P0-3: Soft-404 JSON baselines must NEVER match valid 200 JSON responses!
+    from treadway.signals import build_not_found_baseline
+    nf_msg = build_not_found_baseline({
+        'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"message":"Not found"}',
+    })
+    assert nf_msg.matches({'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"message":"Not found"}'}) is True
+    assert nf_msg.matches({'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"id":1,"secret":"xyz"}'}) is False
+
+    nf_flag = build_not_found_baseline({
+        'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"success":false,"data":null}',
+    })
+    assert nf_flag.matches({'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"success":true,"data":{"id":1}}'}) is False
+
+    nf_empty_list = build_not_found_baseline({
+        'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '[]',
+    })
+    assert nf_empty_list.matches({'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '[{"id":1}]'}) is False
+
 
 def test_calibrate_mount_profile_self_profile_read_write_and_classify_outcome():
     """calibrate_mount_profile captures ffuf-style 404, URL parsing, validation_vs_auth_order, and reversible self-write."""

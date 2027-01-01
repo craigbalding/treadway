@@ -26,12 +26,14 @@ VALID_PREDICATE_KINDS = frozenset({
 })
 
 _HTML_RE = re.compile(r'^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)', re.IGNORECASE)
-_SPA_APP_SHELL_RE = re.compile(
-    r'(?:\bid\s*=\s*["\'](?:__next|__nuxt|___gatsby|root|app|svelte|ember-application)["\']'
+_SPA_STRONG_SHELL_RE = re.compile(
+    r'(?:\bid\s*=\s*["\'](?:__next|__nuxt|___gatsby|svelte|ember-application)["\']'
     r'|__NEXT_DATA__|__NUXT__|data-reactroot|ng-version\s*=|data-sveltekit'
     r'|/_next/static/|/_nuxt/)',
     re.IGNORECASE,
 )
+_SPA_GENERIC_ROOT_RE = re.compile(r'\bid\s*=\s*["\'](?:root|app)["\']', re.IGNORECASE)
+_SCRIPT_TAG_RE = re.compile(r'<script\b', re.IGNORECASE)
 _NOISE_JSON_KEYS = frozenset({
     'timestamp', 'ts', 'requestId', 'request_id', 'now', 'serverTime', 'date',
     'eventId', 'event_id', 'receivedAt', 'received_at', 'traceId', 'trace_id',
@@ -233,8 +235,10 @@ def fingerprint_response(obs: Any) -> ResponseFingerprint:
     elif _is_static_asset_ct(ct):
         family = 'static_asset'
     elif is_html:
+        snippet = body_text[:16384]
         is_app_shell = (
-            bool(_SPA_APP_SHELL_RE.search(body_text[:16384]))
+            bool(_SPA_STRONG_SHELL_RE.search(snippet))
+            or (bool(_SPA_GENERIC_ROOT_RE.search(snippet)) and bool(_SCRIPT_TAG_RE.search(snippet)))
             or any(k in ci for k in ('x-nextjs-page', 'x-nextjs-cache', 'x-nextjs-matched-path'))
             or powered.lower() in {'next.js', 'nuxt'}
         )
@@ -425,6 +429,32 @@ def diff_json_observations(before: Any, after: Any, *, limit: int = 20) -> list[
     return diffs
 
 
+def _extract_json_discriminators(body_text: str) -> dict[str, Any]:
+    """Extract semantic envelope discriminators so soft-404 baselines never match valid 200 JSON responses."""
+    ok, doc = _try_parse_json(body_text)
+    if not ok:
+        return {}
+    if isinstance(doc, list):
+        return {'list_empty': len(doc) == 0}
+    if not isinstance(doc, dict):
+        return {}
+    disc: dict[str, Any] = {}
+    for bkey in ('success', 'ok'):
+        if bkey in doc and isinstance(doc[bkey], bool):
+            disc[bkey] = doc[bkey]
+    if 'status' in doc and isinstance(doc['status'], (str, int, bool)):
+        disc['status'] = str(doc['status']).strip().lower()
+    ckey = _find_code_envelope_key(doc)
+    if ckey is not None and isinstance(doc.get(ckey), (str, int)):
+        disc[f'code:{ckey}'] = str(doc[ckey]).strip().lower()
+    if 'data' in doc:
+        dv = doc['data']
+        disc['data_empty'] = (dv is None or dv == [] or dv == {})
+    if 'errors' in doc:
+        disc['has_errors'] = bool(doc['errors'])
+    return disc
+
+
 @dataclass(frozen=True)
 class NotFoundBaseline:
     """ffuf-style calibrated 404 / soft-404 baseline signature for a mount prefix."""
@@ -437,6 +467,7 @@ class NotFoundBaseline:
     body_bytes: int = 0
     word_count: int = 0
     line_count: int = 0
+    json_discriminators: dict[str, Any] = field(default_factory=dict)
 
     def matches(
         self,
@@ -452,15 +483,6 @@ class NotFoundBaseline:
             return False
         if self.content_type and fp.content_type and fp.content_type != self.content_type:
             return False
-        if self.envelope_family in {'rest_json', 'rfc7807', 'success_flag', 'code_envelope', 'status_flag', 'graphql'}:
-            if fp.envelope_family != self.envelope_family:
-                return False
-            if self.json_top_keys and fp.json_top_keys:
-                base_keys = set(self.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
-                obs_keys = set(fp.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
-                if base_keys and obs_keys and base_keys != obs_keys:
-                    return False
-            return True
         _st, _ci, _pairs, body_text = _extract_obs(obs)
         b_len = len(body_text.encode('utf-8', errors='replace'))
         w_cnt = len(body_text.split())
@@ -468,13 +490,33 @@ class NotFoundBaseline:
         byte_tol = max(min_byte_delta, int(self.body_bytes * length_tolerance_ratio))
         word_tol = max(8, int(self.word_count * length_tolerance_ratio))
         line_tol = max(3, int(self.line_count * length_tolerance_ratio))
-        return (
+        size_close = (
             abs(b_len - self.body_bytes) <= byte_tol
             or (abs(w_cnt - self.word_count) <= word_tol and abs(l_cnt - self.line_count) <= line_tol)
         )
+        if self.envelope_family in {'rest_json', 'rfc7807', 'success_flag', 'code_envelope', 'status_flag', 'graphql'}:
+            if fp.envelope_family != self.envelope_family:
+                return False
+            obs_disc = _extract_json_discriminators(body_text)
+            for dk, dv in (self.json_discriminators or {}).items():
+                if obs_disc.get(dk) != dv:
+                    return False
+            if self.json_top_keys or fp.json_top_keys:
+                base_keys = set(self.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
+                obs_keys = set(fp.json_top_keys) - _NOISE_JSON_KEYS - {'path', 'instance', 'detail', 'message'}
+                if base_keys != obs_keys:
+                    return False
+                if not base_keys:
+                    if set(self.json_top_keys) != set(fp.json_top_keys):
+                        return False
+                    return size_close
+            if 200 <= self.status < 300 and not self.json_discriminators:
+                return size_close
+            return True
+        return size_close
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             'status': self.status,
             'content_type': self.content_type,
             'is_html': self.is_html,
@@ -484,9 +526,13 @@ class NotFoundBaseline:
             'word_count': self.word_count,
             'line_count': self.line_count,
         }
+        if self.json_discriminators:
+            out['json_discriminators'] = dict(self.json_discriminators)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> 'NotFoundBaseline':
+        raw_disc = data.get('json_discriminators')
         return cls(
             status=int(data.get('status') or 0),
             content_type=str(data.get('content_type') or ''),
@@ -496,6 +542,7 @@ class NotFoundBaseline:
             body_bytes=int(data.get('body_bytes') or 0),
             word_count=int(data.get('word_count') or 0),
             line_count=int(data.get('line_count') or 0),
+            json_discriminators=(dict(raw_disc) if isinstance(raw_disc, Mapping) else {}),
         )
 
 
@@ -512,6 +559,7 @@ def build_not_found_baseline(obs: Any) -> NotFoundBaseline:
         body_bytes=len(body_text.encode('utf-8', errors='replace')),
         word_count=len(body_text.split()),
         line_count=body_text.count('\n') + (1 if body_text else 0),
+        json_discriminators=_extract_json_discriminators(body_text),
     )
 
 
@@ -750,12 +798,14 @@ def infer_route_signal(
 
     # Determine layer.
     # Generic 4xx/5xx HTML responses (Tomcat/Spring/nginx/Apache/Cloudflare error pages)
-    # are server/container error pages, never evidence of a frontend HTML app layer.
-    # By contrast, 2xx/3xx HTML or explicit SPA/SSR app shells (Next.js/Nuxt/React/Vue/Angular/Svelte
-    # even on 404) genuinely indicate a frontend HTML mount.
+    # and ANY 5xx HTML response are server/container errors, never frontend HTML mounts.
+    # By contrast, 2xx/3xx HTML or explicit SPA/SSR app shells on 2xx/3xx/404 genuinely
+    # indicate a frontend HTML mount.
     def _is_frontend_html_fp(fp: ResponseFingerprint) -> bool:
-        if fp.envelope_family in {'rsc_stream', 'html_app_shell'}:
+        if fp.envelope_family == 'rsc_stream':
             return True
+        if fp.envelope_family == 'html_app_shell':
+            return bool(fp.status is not None and (200 <= fp.status < 400 or fp.status == 404))
         return bool(fp.is_html and fp.status is not None and 200 <= fp.status < 400)
 
     all_fps = [fp for fp in (fp_allow, fp_deny) if fp is not None]
@@ -1051,6 +1101,8 @@ def calibrate_mount_profile(
     write_allowed_status: int | None = None
     write_readback_immediate: bool | None = None
     write_order = 'unknown'
+    orig_write_val: Any = None
+    has_orig_write_val = False
     if write_path and authorized_session is not None:
         if write_field_name and original_value_getter is not None:
             from .verification_flows import run_mutation_canary
@@ -1073,6 +1125,9 @@ def calibrate_mount_profile(
                 write_allowed_status = ms
             if 'readback_immediate' in canary_res.details:
                 write_readback_immediate = bool(canary_res.details['readback_immediate'])
+            if 'original' in canary_res.details:
+                orig_write_val = canary_res.details['original']
+                has_orig_write_val = True
 
         # Deliberately malformed write probe (auth vs unauth) -> write validation_error + write_validation_vs_auth
         bad_body = (
@@ -1089,6 +1144,17 @@ def calibrate_mount_profile(
         _add_val_sig(mal_w_auth)
         wu_fp = fingerprint_response(mal_w_unauth) if mal_w_unauth is not None else None
         wa_fp = fingerprint_response(mal_w_auth) if mal_w_auth is not None else None
+        # If the server permissively accepted the malformed write (2xx), restore the original field value immediately!
+        if wa_fp is not None and 200 <= wa_fp.status < 300 and write_field_name and has_orig_write_val:
+            try:
+                _rec(
+                    'malformed_write_revert',
+                    authorized_session.request(
+                        write_path, method=write_method, body={write_field_name: orig_write_val}, headers=eff_hdrs,
+                    ),
+                )
+            except Exception:
+                pass
         if wu_fp is not None:
             if wu_fp.status in {400, 415, 422}:
                 write_order = 'validation_before_auth'
