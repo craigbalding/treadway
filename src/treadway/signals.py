@@ -868,12 +868,15 @@ def infer_route_signal(
             allowed_m = SignalMatcher(all_of=tuple(allowed_preds))
         else:
             allowed_m = _standard_rest_allowed()
-        denied_m = SignalMatcher(any_of=(
-            SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'FORBIDDEN'}),
-            SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'UNAUTHENTICATED'}),
-            SignalPredicate('json_ptr', {'pointer': '/errors/0', 'op': 'present'}),
-            SignalPredicate('status', {'in': [401, 403]}),
-        ))
+        gql_deny: list[SignalPredicate] = [SignalPredicate('status', {'in': [401, 403]})]
+        if soft_2xx_deny or has_gql_allow:
+            gql_deny = [
+                SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'FORBIDDEN'}),
+                SignalPredicate('json_ptr', {'pointer': '/errors/0/extensions/code', 'op': 'equals', 'value': 'UNAUTHENTICATED'}),
+                SignalPredicate('json_ptr', {'pointer': '/errors/0', 'op': 'present'}),
+                *gql_deny,
+            ]
+        denied_m = SignalMatcher(any_of=tuple(gql_deny))
     elif fp_ref.envelope_family == 'success_flag' or (fp_deny and fp_deny.envelope_family == 'success_flag'):
         has_sf_allow = (
             (ok_a and isinstance(ja, dict) and ja.get('success') is True)
@@ -886,10 +889,9 @@ def infer_route_signal(
             ))
         else:
             allowed_m = _standard_rest_allowed()
-        deny_any: list[SignalPredicate] = [
-            SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': False}),
-            SignalPredicate('status', {'in': [401, 403]}),
-        ]
+        deny_any: list[SignalPredicate] = [SignalPredicate('status', {'in': [401, 403]})]
+        if soft_2xx_deny or has_sf_allow:
+            deny_any.insert(0, SignalPredicate('json_ptr', {'pointer': '/success', 'op': 'equals', 'value': False}))
         if fp_deny is not None and fp_deny.redirect_prefix:
             deny_any.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
@@ -933,7 +935,8 @@ def infer_route_signal(
             )
             else None
         )
-        if allow_st is not None or (allowed_obs is None and soft_2xx_deny):
+        has_st_allow = bool(allow_st is not None or (allowed_obs is None and soft_2xx_deny))
+        if has_st_allow:
             allowed_m = SignalMatcher(all_of=(
                 SignalPredicate('status', {'min': 200, 'max': 299}),
                 SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': allow_st or 'ok'}),
@@ -941,8 +944,14 @@ def infer_route_signal(
         else:
             allowed_m = _standard_rest_allowed()
         deny_any = [SignalPredicate('status', {'in': [401, 403]})]
-        for dv in ('error', 'denied', 'forbidden', 'unauthorized', 'failed'):
-            deny_any.append(SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': dv}))
+        if soft_2xx_deny or has_st_allow:
+            deny_vals = ['error', 'denied', 'forbidden', 'unauthorized', 'failed', 'fail']
+            if ok_d and isinstance(jd, dict) and isinstance(jd.get('status'), str):
+                obs_dv = jd['status'].strip()
+                if obs_dv and obs_dv not in deny_vals:
+                    deny_vals.insert(0, obs_dv)
+            for dv in deny_vals:
+                deny_any.append(SignalPredicate('json_ptr', {'pointer': '/status', 'op': 'equals', 'value': dv}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
     elif opaque_constant:
         allowed_m = SignalMatcher(all_of=(SignalPredicate('opaque_constant'),))
@@ -957,15 +966,20 @@ def infer_route_signal(
             deny_any.append(SignalPredicate('content_type', {'prefix': 'text/html'}))
         denied_m = SignalMatcher(any_of=tuple(deny_any))
 
-    # Invariant: a synthesized `allowed` matcher must never reject its own 2xx `allowed_obs`.
+    # Dual invariants: synthesized matchers must accept 2xx `allowed_obs` and never misclassify it as `denied`.
     if (
         allowed_obs is not None
         and not opaque_constant
         and fp_allow is not None
         and 200 <= fp_allow.status <= 299
-        and not allowed_m.matches(allowed_obs)
     ):
-        allowed_m = _standard_rest_allowed()
+        if not allowed_m.matches(allowed_obs):
+            allowed_m = _standard_rest_allowed()
+        if denied_m.matches(allowed_obs):
+            fallback_deny = [SignalPredicate('status', {'in': [401, 403]})]
+            if fp_deny is not None and fp_deny.redirect_prefix:
+                fallback_deny.append(SignalPredicate('location_prefix', {'prefix': fp_deny.redirect_prefix}))
+            denied_m = SignalMatcher(any_of=tuple(fallback_deny))
 
     return RouteSignal(
         mount_prefix=mount_prefix,

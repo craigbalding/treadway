@@ -643,3 +643,183 @@ def test_infer_route_signal_does_not_synthesize_bogus_envelope_allowed_from_401_
     assert any(p.kind == 'json_ptr' and p.params.get('pointer') == '/status' for p in sig_genuine.allowed.all_of)
 
 
+def test_run_object_lifecycle_canary_put_reuse_tombstone_and_post_cleanup():
+    """Verify safe create -> readback -> delete lifecycle canary, 409 ID increment, and ID-reuse detection."""
+    from treadway.verification_flows import run_object_lifecycle_canary
+
+    store: dict[str, dict] = {'234': {'id': '234', 'name': 'pre-existing'}}
+    tombstones: set[str] = set()
+    tombstone_mode = {'enabled': False}
+    seq = {'next': 500}
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code: int, doc: dict | None = None):
+            raw = b'' if doc is None else json.dumps(doc).encode()
+            self.send_response(code)
+            if doc is not None:
+                self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            if raw:
+                self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path.startswith('/items/'):
+                oid = self.path.split('/items/', 1)[1]
+                if oid in store:
+                    return self._send(200, store[oid])
+                return self._send(404, {'error': 'not_found'})
+            return self._send(404, {})
+
+        def do_PUT(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            if self.path.startswith('/items/'):
+                oid = self.path.split('/items/', 1)[1]
+                if oid in store or (tombstone_mode['enabled'] and oid in tombstones):
+                    return self._send(409, {'error': 'id_in_use'})
+                store[oid] = {'id': oid, **body}
+                return self._send(200, store[oid])
+            return self._send(404, {})
+
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            if self.path == '/items':
+                oid = str(seq['next'])
+                seq['next'] += 1
+                store[oid] = {'id': oid, **body}
+                return self._send(201, store[oid])
+            return self._send(404, {})
+
+        def do_DELETE(self):
+            if self.path.startswith('/items/'):
+                oid = self.path.split('/items/', 1)[1]
+                if oid in store:
+                    del store[oid]
+                    tombstones.add(oid)
+                    return self._send(204, None)
+                return self._send(404, {'error': 'not_found'})
+            return self._send(404, {})
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), _H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        origin = f'http://127.0.0.1:{srv.server_address[1]}'
+        s = HttpSession(actor='tester', origin=origin)
+
+        # 1. PUT /items/234 collides (409) -> increments to 235 -> readback -> DELETE -> id_reusable=True -> cleaned up!
+        res_reuse = run_object_lifecycle_canary(
+            s, create_path='/items/234', create_method='PUT',
+            create_body={'name': 'canary'},
+            next_id_candidates=('235', '236'),
+            check_id_reusable=True,
+        )
+        assert res_reuse.outcome == 'state_changed'
+        assert res_reuse.reverted is True
+        assert res_reuse.details['created_id'] == '235'
+        assert res_reuse.details['id_collision_skips'] == 1
+        assert res_reuse.details['readback_immediate'] is True
+        assert res_reuse.details['delete_verified'] is True
+        assert res_reuse.details['id_reusable'] is True
+        assert list(store.keys()) == ['234']  # zero residual canary left!
+
+        # 2. Tombstone mode: deleted ID cannot be re-PUT -> id_reusable=False!
+        tombstone_mode['enabled'] = True
+        res_tomb = run_object_lifecycle_canary(
+            s, create_path='/items/237', create_method='PUT',
+            create_body={'name': 'canary2'},
+            check_id_reusable=True,
+        )
+        assert res_tomb.outcome == 'state_changed'
+        assert res_tomb.reverted is True
+        assert res_tomb.details['id_reusable'] is False
+        assert list(store.keys()) == ['234']
+
+        # 3. POST /items -> server assigns ID 500 -> readback -> DELETE verified 404!
+        res_post = run_object_lifecycle_canary(
+            s, create_path='/items', create_method='POST',
+            create_body={'name': 'post-canary'},
+        )
+        assert res_post.outcome == 'state_changed'
+        assert res_post.reverted is True
+        assert res_post.details['created_id'] == '500'
+        assert res_post.details['delete_verified'] is True
+        assert list(store.keys()) == ['234']
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_hard_bastard_wave2_lifecycle_delete_safety_and_signal_dual_invariant():
+    """P0-2: refuse DELETE on empty/'..'/'items' IDs and preserve query strings.
+    P1-4: bare REST 200 {'id':42,'status':'failed'} must not be misclassified as 'denied'."""
+    from treadway.signals import classify_response_outcome
+    from treadway.verification_flows import run_object_lifecycle_canary
+
+    # P1-4: bare REST 200 with domain status='failed' + 401 {'status':'error'} -> allowed, NEVER denied!
+    rest_job_200 = {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"id": 42, "status": "failed"}'}
+    deny_401 = {'status': 401, 'headers': {'content-type': 'application/json'}, 'body': '{"status": "error"}'}
+    sig = infer_route_signal('/jobs', allowed_obs=rest_job_200, denied_obs=deny_401)
+    assert classify_response_outcome(rest_job_200, sig) == 'allowed'
+    assert classify_response_outcome(deny_401, sig) == 'denied'
+
+    # Genuine soft-200 status_flag catches 'fail' and verbatim 'ERROR'
+    ok_env = {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"status": "ok", "items": []}'}
+    deny_upper = {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"status": "ERROR"}'}
+    deny_fail = {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"status": "fail"}'}
+    sig_env = infer_route_signal('/rpc', allowed_obs=ok_env, denied_obs=deny_upper)
+    assert classify_response_outcome(ok_env, sig_env) == 'allowed'
+    assert classify_response_outcome(deny_upper, sig_env) == 'denied'
+    assert classify_response_outcome(deny_fail, sig_env) == 'denied'
+
+    # P0-2: Unsafe/missing IDs must NEVER trigger DELETE /items/ or DELETE /api/v1/items/..
+    deletes_seen: list[str] = []
+
+    class _UnsafeIdHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(n) or b'{}')
+            mode = body.get('mode', 'empty')
+            resp = {'ok': True} if mode == 'empty' else {'id': '..'}
+            raw = json.dumps(resp).encode()
+            self.send_response(201)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_DELETE(self):
+            deletes_seen.append(self.path)
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), _UnsafeIdHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        s = HttpSession(actor='t', origin=f'http://127.0.0.1:{srv.server_address[1]}')
+        for mode in ('empty', 'traversal'):
+            res = run_object_lifecycle_canary(
+                s, create_path='/api/v1/items', create_method='POST',
+                create_body={'mode': mode},
+                delete_path_template='/api/v1/items/{id}',
+            )
+            assert res.reverted is False
+            assert res.details.get('cleanup_skipped') == 'missing_or_unsafe_id'
+        assert deletes_seen == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
+

@@ -14,7 +14,7 @@ and ``signals.SignalMatcher`` — zero security-card jargon:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .sessions import HttpObservation, HttpSession
 from .signals import (
@@ -522,6 +522,256 @@ def run_session_revocation_flow(
             'primary_token_post_logout_status': obs_tok.status,
             'full_jar_cache_replay_accepted': cache_replay_accepted,
         },
+    )
+
+
+def _is_safe_object_id(obj_id: str, collection_seg: str = '') -> bool:
+    s = (obj_id or '').strip()
+    if not s or s in {'.', '..'} or '/' in s or '\\' in s or any(ord(c) < 32 for c in s):
+        return False
+    if collection_seg and s == collection_seg:
+        return False
+    return True
+
+
+def _extract_created_id(
+    obs: HttpObservation,
+    create_path: str,
+    *,
+    create_method: str = 'POST',
+    id_extractor: Any = None,
+) -> str:
+    """Extract a newly created object identifier from response JSON, ``Location`` header, or PUT path."""
+    from urllib.parse import urlsplit
+
+    if callable(id_extractor):
+        try:
+            val = id_extractor(obs)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        except Exception:
+            pass
+    try:
+        doc = obs.json()
+    except Exception:
+        doc = None
+    if isinstance(doc, Mapping):
+        for k in ('id', 'uuid', 'key', 'slug', 'itemId', 'item_id'):
+            v = doc.get(k)
+            if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
+                return str(v).strip()
+        for wrap in ('data', 'item', 'result', 'record', 'object'):
+            sub = doc.get(wrap)
+            if isinstance(sub, Mapping):
+                for k in ('id', 'uuid', 'key', 'slug'):
+                    v = sub.get(k)
+                    if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
+                        return str(v).strip()
+    loc = (obs.header('location') or '').strip()
+    if loc:
+        segs = [s for s in (urlsplit(loc).path or '').rstrip('/').split('/') if s]
+        if segs:
+            return segs[-1]
+    if (create_method or '').upper() == 'PUT':
+        segs = [s for s in (urlsplit(create_path).path or '').rstrip('/').split('/') if s]
+        if len(segs) >= 2:
+            return segs[-1]
+    return ''
+
+
+def run_object_lifecycle_canary(
+    session: HttpSession,
+    *,
+    create_path: str,
+    create_method: str = 'POST',
+    create_body: Any = None,
+    create_form: Mapping[str, Any] | None = None,
+    read_path_template: str | None = None,
+    delete_path_template: str | None = None,
+    id_extractor: Any = None,
+    next_id_candidates: Sequence[str] = (),
+    check_id_reusable: bool = False,
+    headers: Mapping[str, str] | None = None,
+    auto_csrf: bool = True,
+    send_origin: bool = True,
+    csrf_header_name: str = 'X-CSRF-Token',
+) -> VerificationFlowResult:
+    """Safe create -> readback -> delete object lifecycle canary for routes without a self-profile mutation.
+
+    Works for both JSON APIs (``create_body``) and URL-encoded web forms (``create_form``).
+    For ``PUT /items/{id}`` routes:
+      - If the initial ID collides with ``409 Conflict`` and ``next_id_candidates`` are provided,
+        increments cleanly through candidates until a free ID succeeds.
+      - When ``check_id_reusable=True``, probes whether the deleted ID can be re-PUT cleanly
+        (cleaning up the second canary immediately) and reports ``details['id_reusable']``.
+    """
+    import re as _re
+    from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+    m_up = (create_method or 'POST').upper()
+    if m_up not in {'POST', 'PUT'}:
+        raise ValueError(f'run_object_lifecycle_canary requires create_method POST or PUT, got {m_up!r}')
+    hdrs = dict(headers) if headers else None
+    mut_hdrs = _mutation_headers(
+        session, hdrs, auto_csrf=auto_csrf, send_origin=send_origin, csrf_header_name=csrf_header_name,
+    )
+    refs: list[FlowObservationRef] = []
+
+    def _send_write(path: str, method: str, body: Any, form: Mapping[str, Any] | None) -> HttpObservation:
+        if form is not None:
+            encoded = urlencode(dict(form), doseq=True).encode('utf-8')
+            fhdrs = dict(mut_hdrs or {})
+            if not any(k.lower() == 'content-type' for k in fhdrs):
+                fhdrs['Content-Type'] = 'application/x-www-form-urlencoded'
+            return session.request_raw(path, method=method, body=encoded, headers=list(fhdrs.items()))
+        return session.request(path, method=method, body=body, headers=mut_hdrs)
+
+    def _with_replaced_last_seg(path: str, new_seg: str) -> str:
+        sp = urlsplit(path)
+        clean_p = (sp.path or '/').rstrip('/')
+        prefix = clean_p.rsplit('/', 1)[0] if '/' in clean_p else ''
+        new_p = f"{prefix}/{quote(new_seg, safe='')}" if prefix else f"/{quote(new_seg, safe='')}"
+        return urlunsplit(('', '', new_p, sp.query, ''))
+
+    def _with_appended_seg(path: str, seg: str) -> str:
+        sp = urlsplit(path)
+        clean_p = (sp.path or '/').rstrip('/')
+        new_p = f"{clean_p}/{quote(seg, safe='')}"
+        return urlunsplit(('', '', new_p, sp.query, ''))
+
+    def _resolve_tmpl(tmpl: str | None, obj_id: str, fallback: str, *, allow_unsafe: bool = False) -> str:
+        if not tmpl:
+            return fallback
+        if '{' in tmpl and '}' in tmpl:
+            if not allow_unsafe and not obj_id:
+                return ''
+            if '{id}' in tmpl:
+                return tmpl.replace('{id}', quote(obj_id, safe=''))
+            return _re.sub(r'\{[^{}/]+\}', lambda _m: quote(obj_id, safe=''), tmpl, count=1)
+        return tmpl
+
+    # 1. Create (with optional 409 Conflict ID-increment fallback for PUT /items/{id})
+    candidate_paths: list[str] = [create_path]
+    if m_up == 'PUT' and next_id_candidates:
+        for cid in next_id_candidates:
+            cs = str(cid).strip()
+            if not _is_safe_object_id(cs):
+                continue
+            cp = _with_replaced_last_seg(create_path, cs)
+            if cp not in candidate_paths:
+                candidate_paths.append(cp)
+
+    obs_create: HttpObservation | None = None
+    used_create_path = create_path
+    id_collision_skips = 0
+    for idx, cp in enumerate(candidate_paths):
+        used_create_path = cp
+        obs_create = _send_write(cp, m_up, create_body, create_form)
+        refs.append(_ref('create' if idx == 0 else f'create_retry_{idx}', session, m_up, cp, obs_create))
+        if 200 <= obs_create.status <= 299:
+            break
+        if obs_create.status == 409 and idx + 1 < len(candidate_paths):
+            id_collision_skips += 1
+            continue
+        break
+
+    if obs_create is None or not (200 <= obs_create.status <= 299):
+        st = obs_create.status if obs_create is not None else 0
+        return VerificationFlowResult(
+            flow_type='object_lifecycle_canary',
+            outcome='readback_auth_failed' if st in {401, 403} else 'control_failed',
+            observations=tuple(refs),
+            evidence_refs=_evidence_ids(refs),
+            reverted=True,
+            details={'create_status': st, 'create_path': used_create_path, 'id_collision_skips': id_collision_skips},
+        )
+
+    raw_id = _extract_created_id(obs_create, used_create_path, create_method=m_up, id_extractor=id_extractor)
+    create_segs = [s for s in (urlsplit(used_create_path).path or '').rstrip('/').split('/') if s]
+    coll_seg = (create_segs[-1] if (m_up == 'POST' and create_segs) else '')
+    safe_id = raw_id if _is_safe_object_id(raw_id, collection_seg=coll_seg) else ''
+
+    default_item_path = (
+        used_create_path
+        if (m_up == 'PUT' and safe_id)
+        else (_with_appended_seg(used_create_path, safe_id) if safe_id else '')
+    )
+    read_path = _resolve_tmpl(read_path_template, safe_id, default_item_path) if (read_path_template or default_item_path) else ''
+    delete_path = _resolve_tmpl(delete_path_template, safe_id, default_item_path) if (delete_path_template or default_item_path) else ''
+
+    # 2. Readback + 3. Guaranteed Cleanup via DELETE (try...finally so exceptions never orphan live canaries!)
+    readback_ok: bool | None = None
+    cleanup_status: int | None = None
+    reverted = False
+    delete_verified: bool | None = None
+    cleanup_skipped = ''
+    cleanup_done = False
+
+    def _run_cleanup(step_name: str = 'cleanup') -> bool:
+        nonlocal cleanup_status, reverted, cleanup_done, cleanup_skipped
+        if not delete_path:
+            cleanup_skipped = 'missing_or_unsafe_id'
+            return False
+        obs_del = session.request(delete_path, method='DELETE', headers=mut_hdrs)
+        refs.append(_ref(step_name, session, 'DELETE', delete_path, obs_del))
+        cleanup_status = obs_del.status
+        reverted = 200 <= obs_del.status <= 299
+        cleanup_done = True
+        return reverted
+
+    try:
+        if read_path:
+            obs_rb = session.request(read_path, method='GET', headers=hdrs)
+            refs.append(_ref('readback', session, 'GET', read_path, obs_rb))
+            readback_ok = 200 <= obs_rb.status <= 299
+    finally:
+        if not cleanup_done:
+            try:
+                _run_cleanup('cleanup')
+            except Exception:
+                pass
+
+    if reverted and read_path:
+        try:
+            obs_post = session.request(read_path, method='GET', headers=hdrs)
+            refs.append(_ref('verify_deleted', session, 'GET', read_path, obs_post))
+            delete_verified = obs_post.status in {404, 410}
+        except Exception:
+            delete_verified = None
+
+    # 4. Optional ID-reuse probe (for PUT /items/{id} tombstoning vs reusable IDs)
+    id_reusable: bool | None = None
+    if check_id_reusable and m_up == 'PUT' and reverted and delete_path:
+        obs_reuse = _send_write(used_create_path, m_up, create_body, create_form)
+        refs.append(_ref('reuse_check', session, m_up, used_create_path, obs_reuse))
+        id_reusable = 200 <= obs_reuse.status <= 299
+        if id_reusable:
+            reverted = False
+            try:
+                _run_cleanup('reuse_cleanup')
+            except Exception:
+                reverted = False
+
+    details: dict[str, Any] = {
+        'create_status': obs_create.status,
+        'create_path': used_create_path,
+        'created_id': safe_id,
+        'readback_immediate': readback_ok,
+        'cleanup_status': cleanup_status,
+        'delete_verified': delete_verified,
+        'id_collision_skips': id_collision_skips,
+        'id_reusable': id_reusable,
+    }
+    if cleanup_skipped:
+        details['cleanup_skipped'] = cleanup_skipped
+
+    return VerificationFlowResult(
+        flow_type='object_lifecycle_canary',
+        outcome='state_changed' if (readback_ok is not False) else 'unchanged',
+        observations=tuple(refs),
+        evidence_refs=_evidence_ids(refs),
+        reverted=reverted,
+        details=details,
     )
 
 
